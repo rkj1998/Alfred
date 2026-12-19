@@ -26,6 +26,7 @@ from config import (
     resource_path,
     save_config_to_env,
 )
+from workflows import SavedTask, VALID_TASK_TYPES, WorkflowStore, default_workflows_path
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ STATUS_COLORS: dict[str, tuple[str, str]] = {
     "PLANNING": ("#F28B82", "#311A2B"),
     "EXECUTING_TOOL": ("#34A853", "#122A1E"),
     "MUTED": ("#A855F7", "#251833"),
+    "PAUSED": ("#F59E0B", "#2D2212"),
     "ERROR": ("#EF4444", "#331417"),
 }
 
@@ -55,6 +57,7 @@ STATUS_DISPLAY_LABELS: dict[str, str] = {
     "PLANNING": "Planning",
     "EXECUTING_TOOL": "Running",
     "MUTED": "Muted",
+    "PAUSED": "Paused",
     "ERROR": "Error",
 }
 
@@ -67,6 +70,7 @@ _STATE_ALIASES: dict[str, str] = {
     "running tool": "EXECUTING_TOOL",
     "executing tool": "EXECUTING_TOOL",
     "muted": "MUTED",
+    "paused": "PAUSED",
     "error": "ERROR",
 }
 
@@ -160,6 +164,8 @@ class MaterialVisualizer(tk.Canvas):
             self._draw_executing_tool()
         elif self.state == "MUTED":
             self._draw_muted()
+        elif self.state == "PAUSED":
+            self._draw_paused()
         elif self.state == "ERROR":
             self._draw_error()
         else:
@@ -311,6 +317,20 @@ class MaterialVisualizer(tk.Canvas):
             capstyle=tk.ROUND,
         )
 
+    def _draw_paused(self) -> None:
+        cx, cy = self.WIDTH / 2.0, self.HEIGHT / 2.0
+        half_h = 7.5
+        for dx in (-6.0, 6.0):
+            self.create_line(
+                cx + dx,
+                cy - half_h,
+                cx + dx,
+                cy + half_h,
+                fill="#F59E0B",
+                width=4,
+                capstyle=tk.ROUND,
+            )
+
     def _draw_error(self) -> None:
         cy = self.HEIGHT / 2.0
         pulse = 0.5 + 0.5 * math.sin(self._phase * 4.0)
@@ -400,13 +420,17 @@ class SettingsWindow(ctk.CTkToplevel):
         master: ctk.CTk,
         env_file: Path,
         on_save: Callable[[AlfredConfig], None],
+        on_run_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(master)
         self._env_file = env_file
         self._on_save = on_save
+        self._on_run_task = on_run_task
+        self._workflow_store = WorkflowStore(default_workflows_path(self._env_file))
+        self._editing_task_name: str | None = None
 
         self.title("Alfred Settings")
-        self.geometry("500x645")
+        self.geometry("530x680")
         self.resizable(False, False)
         self.configure(fg_color="#111318")
         self.attributes("-topmost", True)
@@ -414,8 +438,19 @@ class SettingsWindow(ctk.CTkToplevel):
         raw = read_raw_env_settings(self._env_file)
         in_devices, out_devices = list_audio_devices()
 
-        container = ctk.CTkScrollableFrame(self, fg_color="#111318")
-        container.pack(fill="both", expand=True, padx=16, pady=(14, 8))
+        self.tabview = ctk.CTkTabview(
+            self,
+            fg_color="#111318",
+            segmented_button_fg_color="#1B1F2A",
+            segmented_button_selected_color="#2563EB",
+            segmented_button_unselected_color="#1B1F2A",
+        )
+        self.tabview.pack(fill="both", expand=True, padx=14, pady=(10, 6))
+        general_tab = self.tabview.add("General")
+        tasks_tab = self.tabview.add("Tasks")
+
+        container = ctk.CTkScrollableFrame(general_tab, fg_color="#111318")
+        container.pack(fill="both", expand=True, padx=4, pady=4)
 
         ctk.CTkLabel(
             container,
@@ -583,7 +618,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self.audio_out_combo.set(match_device_label(raw["AUDIO_OUTPUT_DEVICE"], out_devices))
         self.audio_out_combo.pack(fill="x", pady=(0, 10))
 
-        # 8. Start Minimized toggle
+        # 8. Start Minimized & Auto-Start on Summon toggles
         self.start_minimized_var = tk.BooleanVar(
             value=_parse_bool(raw.get("START_MINIMIZED"), default=False)
         )
@@ -594,7 +629,22 @@ class SettingsWindow(ctk.CTkToplevel):
             text_color="#CBD5E1",
             progress_color="#2563EB",
         )
-        self.start_minimized_switch.pack(anchor="w", pady=(4, 8))
+        self.start_minimized_switch.pack(anchor="w", pady=(4, 6))
+
+        self.auto_start_var = tk.BooleanVar(
+            value=_parse_bool(raw.get("AUTO_START_ON_SUMMON"), default=True)
+        )
+        self.auto_start_switch = ctk.CTkSwitch(
+            container,
+            text="Auto-Resume when Summoned via Ctrl+Space (AUTO_START_ON_SUMMON)",
+            variable=self.auto_start_var,
+            text_color="#CBD5E1",
+            progress_color="#2563EB",
+        )
+        self.auto_start_switch.pack(anchor="w", pady=(2, 8))
+
+        # Tasks Tab (Saved Workflows & Scripts)
+        self._build_tasks_tab(tasks_tab)
 
         self.error_label = ctk.CTkLabel(
             self,
@@ -700,6 +750,199 @@ class SettingsWindow(ctk.CTkToplevel):
             text=f"Window Focus Settle Delay (FOCUS_SETTLE_MS): {int(round(value))} ms"
         )
 
+    def _build_tasks_tab(self, parent: Any) -> None:
+        ctk.CTkLabel(
+            parent,
+            text="Saved Tasks & Scripts (workflows.json)",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#F8FAFC",
+        ).pack(anchor="w", padx=6, pady=(4, 2))
+        ctk.CTkLabel(
+            parent,
+            text="Trigger by voice with 'run <task name>' or click Run below.",
+            font=ctk.CTkFont(size=11),
+            text_color="#94A3B8",
+        ).pack(anchor="w", padx=6, pady=(0, 8))
+
+        self._tasks_list_frame = ctk.CTkScrollableFrame(
+            parent,
+            fg_color="#0D0F14",
+            height=170,
+        )
+        self._tasks_list_frame.pack(fill="x", padx=6, pady=(0, 10))
+
+        self._add_label(parent, "Task Name")
+        self.task_name_entry = ctk.CTkEntry(
+            parent,
+            placeholder_text="e.g. Morning Brief or Clear Temp",
+            fg_color="#1B1F2A",
+            border_color="#2B3140",
+        )
+        self.task_name_entry.pack(fill="x", padx=6, pady=(0, 8))
+
+        self._add_label(parent, "Task Type")
+        self.task_type_seg = ctk.CTkSegmentedButton(
+            parent,
+            values=list(VALID_TASK_TYPES),
+            fg_color="#1B1F2A",
+            selected_color="#2563EB",
+            unselected_color="#1B1F2A",
+        )
+        self.task_type_seg.set("instruction")
+        self.task_type_seg.pack(fill="x", padx=6, pady=(0, 8))
+
+        self._add_label(parent, "Instruction Prompt or PowerShell Script")
+        self.task_content_box = ctk.CTkTextbox(
+            parent,
+            height=96,
+            fg_color="#1B1F2A",
+            border_color="#2B3140",
+            border_width=1,
+            text_color="#F8FAFC",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            wrap="word",
+        )
+        self.task_content_box.pack(fill="x", padx=6, pady=(0, 10))
+
+        btn_row = ctk.CTkFrame(parent, fg_color="transparent")
+        btn_row.pack(fill="x", padx=6, pady=(0, 6))
+
+        ctk.CTkButton(
+            btn_row,
+            text="New",
+            width=66,
+            fg_color="#242A38",
+            hover_color="#323A4E",
+            command=self._clear_task_editor,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row,
+            text="Save Task",
+            width=96,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self._save_task_from_editor,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row,
+            text="Delete",
+            width=74,
+            fg_color="#3B1A1E",
+            hover_color="#5A232A",
+            text_color="#FCA5A5",
+            command=self._delete_selected_task,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row,
+            text="Run",
+            width=74,
+            fg_color="#14532D",
+            hover_color="#166534",
+            text_color="#BBF7D0",
+            command=self._run_selected_task,
+        ).pack(side="right")
+
+        self._refresh_tasks_list()
+
+    def _refresh_tasks_list(self) -> None:
+        for child in self._tasks_list_frame.winfo_children():
+            child.destroy()
+
+        tasks = self._workflow_store.list_tasks()
+        if not tasks:
+            ctk.CTkLabel(
+                self._tasks_list_frame,
+                text="No saved tasks yet. Add an instruction or script below.",
+                font=ctk.CTkFont(size=11),
+                text_color="#64748B",
+            ).pack(anchor="w", padx=8, pady=8)
+            return
+
+        for task in tasks:
+            row = ctk.CTkFrame(self._tasks_list_frame, fg_color="#161A23", corner_radius=8)
+            row.pack(fill="x", padx=4, pady=3)
+            badge = "[Script]" if task.type == "script" else "[Prompt]"
+            preview = " ".join(task.content.split())
+            if len(preview) > 38:
+                preview = preview[:37] + "…"
+            ctk.CTkButton(
+                row,
+                text=f"{badge} {task.name} — {preview}",
+                anchor="w",
+                fg_color="transparent",
+                hover_color="#242A38",
+                text_color="#E2E8F0",
+                font=ctk.CTkFont(size=11),
+                command=lambda t=task: self._load_task_into_editor(t),
+            ).pack(side="left", fill="x", expand=True, padx=4, pady=2)
+            ctk.CTkButton(
+                row,
+                text="Run",
+                width=48,
+                height=24,
+                fg_color="#14532D",
+                hover_color="#166534",
+                text_color="#BBF7D0",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda name=task.name: self._trigger_task_run(name),
+            ).pack(side="right", padx=6, pady=3)
+
+    def _load_task_into_editor(self, task: SavedTask) -> None:
+        self._editing_task_name = task.name
+        self.task_name_entry.delete(0, "end")
+        self.task_name_entry.insert(0, task.name)
+        self.task_type_seg.set(task.type)
+        self.task_content_box.delete("1.0", "end")
+        self.task_content_box.insert("1.0", task.content)
+        self.error_label.configure(text="")
+
+    def _clear_task_editor(self) -> None:
+        self._editing_task_name = None
+        self.task_name_entry.delete(0, "end")
+        self.task_type_seg.set("instruction")
+        self.task_content_box.delete("1.0", "end")
+        self.error_label.configure(text="")
+
+    def _save_task_from_editor(self) -> None:
+        try:
+            task = SavedTask(
+                name=self.task_name_entry.get(),
+                type=self.task_type_seg.get(),  # type: ignore[arg-type]
+                content=self.task_content_box.get("1.0", "end"),
+            )
+        except ValueError as exc:
+            self.error_label.configure(text=str(exc))
+            return
+
+        self._workflow_store.upsert_task(task, previous_name=self._editing_task_name)
+        self._editing_task_name = task.name
+        self.error_label.configure(text="")
+        self._refresh_tasks_list()
+
+    def _delete_selected_task(self) -> None:
+        name = self.task_name_entry.get().strip() or (self._editing_task_name or "")
+        if not name:
+            self.error_label.configure(text="Select a task to delete.")
+            return
+        self._workflow_store.delete_task(name)
+        self._clear_task_editor()
+        self._refresh_tasks_list()
+
+    def _run_selected_task(self) -> None:
+        name = self.task_name_entry.get().strip() or (self._editing_task_name or "")
+        if not name:
+            self.error_label.configure(text="Select or save a task to run.")
+            return
+        if self._workflow_store.get_task(name) is None:
+            self._save_task_from_editor()
+        self._trigger_task_run(name)
+
+    def _trigger_task_run(self, name: str) -> None:
+        if self._on_run_task is not None:
+            self._on_run_task(name)
+        else:
+            self.error_label.configure(text="Connect Alfred before running saved tasks.")
+
     def _handle_save(self) -> None:
         try:
             cfg = AlfredConfig(
@@ -713,6 +956,7 @@ class SettingsWindow(ctk.CTkToplevel):
                 audio_input_device=parse_device_selection(self.audio_in_combo.get()),
                 audio_output_device=parse_device_selection(self.audio_out_combo.get()),
                 start_minimized=bool(self.start_minimized_var.get()),
+                auto_start_on_summon=bool(self.auto_start_var.get()),
             )
         except ValueError as exc:
             self.error_label.configure(text=str(exc))
@@ -747,6 +991,11 @@ class AlfredUI:
         self._enable_tray = enable_tray
 
         self._muted = False
+        self._paused = False
+        self._auto_start_on_summon = _parse_bool(
+            read_raw_env_settings(self._env_file).get("AUTO_START_ON_SUMMON"),
+            default=True,
+        )
         self._status = "IDLE"
         self._detail_text = ""
         self._log_expanded = False
@@ -1101,10 +1350,71 @@ class AlfredUI:
         muted = self._controller.toggle_mute()
         self.set_muted_visual(muted)
 
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def set_paused_visual(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        if self._paused:
+            self._stop_btn.configure(
+                text="Start",
+                fg_color="#14532D",
+                hover_color="#166534",
+                text_color="#BBF7D0",
+            )
+            self.set_detail_text("")
+            self.set_status("PAUSED")
+            self.set_muted_visual(True)
+        else:
+            self._stop_btn.configure(
+                text="Stop",
+                fg_color="#3B1A1E",
+                hover_color="#5A232A",
+                text_color="#FCA5A5",
+            )
+            if self._status == "PAUSED":
+                self.set_status("MUTED" if self._muted else "LISTENING")
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.update_menu()
+            except Exception:
+                pass
+
+    def pause_agent(self) -> int:
+        """Cancel active actions, mute mic, and enter persistent PAUSED state."""
+        pauser = getattr(self._controller, "pause_agent", None)
+        if callable(pauser):
+            cancelled = int(pauser())
+        else:
+            cancelled = self._controller.cancel_actions()
+            self._set_muted(True)
+        self.set_paused_visual(True)
+        self.append_log(f"Paused Alfred (cancelled {cancelled} active action(s))")
+        return cancelled
+
+    def resume_agent(self) -> None:
+        """Resume Alfred from PAUSED state."""
+        resumer = getattr(self._controller, "resume_agent", None)
+        if callable(resumer):
+            resumer()
+        else:
+            self._set_muted(False)
+        self.set_paused_visual(False)
+        self.set_muted_visual(False)
+        self.set_status("LISTENING")
+        self.append_log("Resumed Alfred")
+
+    def toggle_pause_agent(self) -> bool:
+        """Toggle between PAUSED and active states. Returns new paused flag."""
+        if self._paused:
+            self.resume_agent()
+        else:
+            self.pause_agent()
+        return self._paused
+
     def _on_stop_clicked(self) -> None:
-        cancelled = self._controller.cancel_actions()
-        self.set_detail_text("")
-        self.append_log(f"Cancelled {cancelled} active action(s)")
+        self.toggle_pause_agent()
 
     def handle_escape_hotkey(self) -> None:
         """Cancel active actions, or hide the bar to the tray if nothing is running."""
@@ -1117,8 +1427,17 @@ class AlfredUI:
 
     def handle_mute_hotkey(self) -> None:
         """Toggle mic mute via Ctrl+Shift+M when the floating bar is visible."""
-        if self.is_bar_visible():
+        if self.is_bar_visible() and not self._paused:
             self._on_mute_clicked()
+
+    def _on_run_saved_task(self, name: str) -> None:
+        runner = getattr(self._controller, "run_saved_task", None)
+        if callable(runner):
+            started = bool(runner(name))
+            if not started:
+                self.append_log(f"Cannot run '{name}' yet — Alfred is not connected.")
+        else:
+            self.append_log(f"Saved task '{name}' requested.")
 
     def open_settings(self) -> None:
         if self._settings_win is not None and self._settings_win.winfo_exists():
@@ -1129,14 +1448,16 @@ class AlfredUI:
             self.root,
             env_file=self._env_file,
             on_save=self._on_settings_saved,
+            on_run_task=self._on_run_saved_task,
         )
 
     def _on_settings_saved(self, new_config: AlfredConfig) -> None:
+        self._auto_start_on_summon = bool(new_config.auto_start_on_summon)
         self.append_log(
             f"Saved settings (voice={new_config.voice_name}, planner={new_config.planner_model}, "
             f"thinking={new_config.thinking_level}). Reconnecting..."
         )
-        self.set_status("IDLE")
+        self.set_status("PAUSED" if self._paused else "IDLE")
         self._controller.reload_config(new_config)
 
     def is_bar_visible(self) -> bool:
@@ -1151,7 +1472,13 @@ class AlfredUI:
         except Exception:
             pass
         self._start_animation_loop()
-        self._set_muted(False)
+        if self._paused:
+            if self._auto_start_on_summon:
+                self.resume_agent()
+            else:
+                self.set_paused_visual(True)
+        else:
+            self._set_muted(False)
 
     def hide_bar(self) -> None:
         self._stop_animation_loop()
@@ -1170,6 +1497,10 @@ class AlfredUI:
                 "Show / Hide Alfred (Ctrl+Space)",
                 lambda _icon, _item: self.root.after(0, self.toggle_bar_visibility),
                 default=True,
+            ),
+            pystray.MenuItem(
+                "Start / Pause Agent",
+                lambda _icon, _item: self.root.after(0, self.toggle_pause_agent),
             ),
             pystray.MenuItem(
                 "Mute / Unmute Mic",
@@ -1215,6 +1546,8 @@ class AlfredUI:
             )
         elif etype == "planner_detail":
             self.set_detail_text(str(event.get("detail_text", "")))
+        elif etype == "paused":
+            self.set_paused_visual(bool(event.get("paused", False)))
         elif etype == "mute":
             self.set_muted_visual(bool(event.get("muted", False)))
         elif etype == "transcript":

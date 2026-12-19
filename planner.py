@@ -106,16 +106,18 @@ Available tools and their exact argument schemas (encode arguments in args_json)
 - type_text: {"text": str, "press_enter": bool, "window_title": str|null}
 - press_key: {"keys": str, "window_title": str|null}
 - scroll: {"amount": int, "x": int|null, "y": int|null, "window_title": str|null}
-- open_url: {"url": str, "new_tab": bool}
+- open_url: {"url": str, "new_tab": bool, "browser": "default"|"chrome"|"edge"|"firefox"}
 - click_text: {"text": str, "exact": bool}
 - fill_input: {"field": str, "value": str, "press_enter": bool}
 - get_page_summary: {"max_chars": int}
 
 Rules:
-1. Prefer Playwright browser tools (open_url, click_text, fill_input, get_page_summary) for web tasks.
-2. Prefer focus_window + UI Automation target names in click_element over raw coordinates when possible.
-3. Keep plans short and deterministic (<= 12 steps).
-4. Set is_high_risk=true ONLY for deleting files, sending messages/emails/posts, or running arbitrary shell commands.
+1. Prefer Playwright browser tools (open_url, click_text, fill_input, get_page_summary) when Chrome/Edge CDP is active, or focus_window + click_element / type_text when driving native or non-CDP browser windows.
+2. Always pass browser="edge" / "chrome" / "firefox" to open_url when the user specifies a browser.
+3. Prefer focus_window + UI Automation target names in click_element over raw coordinates when possible, and include window_title so foreground HWND verification catches focus drift.
+4. For entering prompts into web apps (e.g. Gemini, ChatGPT, WhatsApp), click the input field and use type_text with press_enter=true (clipboard paste is used automatically for long or multiline prompts).
+5. Keep plans short, verifiable, and deterministic (<= 12 steps). Execution stops immediately if any step fails.
+6. Set is_high_risk=true ONLY for deleting files, sending messages/emails/posts, or running arbitrary shell commands.
 """
 
 
@@ -206,7 +208,7 @@ class TaskPlanner:
 
         try:
             screenshot_bytes, desktop_state = await asyncio.gather(
-                self._screen.capture_snapshot(),
+                self._screen.capture_snapshot(max_width=1920, quality=85),
                 self._tools.os.get_desktop_state(),
             )
 
@@ -314,12 +316,13 @@ class TaskPlanner:
                 }
                 completed.append(step_record)
 
-                if result.get("status") not in {"ok"}:
+                if result.get("status") not in {"ok"} or result.get("ok") is False:
                     await self._report_progress(
                         f"Stopped at step {idx}/{len(steps)}: {result.get('status')} — {result.get('error', '')}"
                     )
                     return {
                         "status": result.get("status", "error"),
+                        "ok": False,
                         "summary": plan.summary,
                         "completed_steps": completed,
                         "failed_step": idx,
@@ -329,6 +332,7 @@ class TaskPlanner:
             await self._report_progress(f"Completed all {len(steps)} step(s).")
             return {
                 "status": "ok",
+                "ok": True,
                 "summary": plan.summary,
                 "completed_steps": completed,
             }

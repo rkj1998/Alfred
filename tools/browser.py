@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
 import subprocess
+import urllib.request
 import webbrowser
 from typing import Any
 
@@ -16,26 +18,166 @@ from tools.safety import ActionCancelledError
 
 logger = logging.getLogger(__name__)
 
+VALID_BROWSERS = ("default", "chrome", "edge", "firefox")
+
 _CHROME_CANDIDATE_PATHS = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 )
+_EDGE_CANDIDATE_PATHS = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+_FIREFOX_CANDIDATE_PATHS = (
+    r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+)
 
 
-def _open_url_in_system_browser_sync(url: str, new_tab: bool = False) -> dict[str, Any]:
-    """Open URL directly in the user's running Chrome or default Windows browser."""
-    chrome_exe = shutil.which("chrome") or shutil.which("chrome.exe")
-    if not chrome_exe:
+def normalize_browser_name(browser: str | None) -> str:
+    """Normalize browser argument to one of 'default', 'chrome', 'edge', or 'firefox'."""
+    cleaned = (browser or "default").strip().lower()
+    if cleaned in {"", "default", "system"}:
+        return "default"
+    if cleaned in {"edge", "msedge", "microsoft edge"}:
+        return "edge"
+    if cleaned in {"chrome", "google chrome"}:
+        return "chrome"
+    if cleaned in {"firefox", "mozilla firefox"}:
+        return "firefox"
+    return "default"
+
+
+def _find_browser_exe(browser: str) -> str | None:
+    if browser == "chrome":
+        exe = shutil.which("chrome") or shutil.which("chrome.exe")
+        if exe:
+            return exe
         for candidate in _CHROME_CANDIDATE_PATHS:
             if os.path.exists(candidate):
-                chrome_exe = candidate
-                break
+                return candidate
+        return None
+    if browser == "edge":
+        exe = shutil.which("msedge") or shutil.which("msedge.exe")
+        if exe:
+            return exe
+        for candidate in _EDGE_CANDIDATE_PATHS:
+            if os.path.exists(candidate):
+                return candidate
+        return None
+    if browser == "firefox":
+        exe = shutil.which("firefox") or shutil.which("firefox.exe")
+        if exe:
+            return exe
+        for candidate in _FIREFOX_CANDIDATE_PATHS:
+            if os.path.exists(candidate):
+                return candidate
+        return None
+    return None
 
+
+def _cdp_matches_browser_sync(cdp_url: str, target_browser: str) -> bool:
+    """Return True only if an active CDP endpoint at cdp_url matches target_browser."""
+    if target_browser == "firefox":
+        return False
+    if target_browser == "default":
+        return True
+    version_url = f"{cdp_url.rstrip('/')}/json/version"
+    try:
+        with urllib.request.urlopen(version_url, timeout=0.6) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        browser_header = str(payload.get("Browser", ""))
+        if target_browser == "edge":
+            return "Edg/" in browser_header or "Edge" in browser_header
+        if target_browser == "chrome":
+            return "Chrome/" in browser_header and "Edg/" not in browser_header
+    except Exception:
+        return False
+    return False
+
+
+def _open_url_in_system_browser_sync(
+    url: str,
+    new_tab: bool = False,
+    browser: str = "default",
+) -> dict[str, Any]:
+    """Open URL in the explicitly requested browser or default Windows browser."""
+    target = normalize_browser_name(browser)
+
+    if target == "edge":
+        edge_exe = _find_browser_exe("edge")
+        if edge_exe:
+            subprocess.Popen([edge_exe, url], shell=False)
+            return {
+                "status": "ok",
+                "ok": True,
+                "url": url,
+                "browser": "edge",
+                "cdp": False,
+                "method": "edge_process",
+            }
+        subprocess.Popen(["cmd", "/c", "start", "", "msedge", url], shell=False)
+        return {
+            "status": "ok",
+            "ok": True,
+            "url": url,
+            "browser": "edge",
+            "cdp": False,
+            "method": "edge_start",
+        }
+
+    if target == "chrome":
+        chrome_exe = _find_browser_exe("chrome")
+        if chrome_exe:
+            subprocess.Popen([chrome_exe, url], shell=False)
+            return {
+                "status": "ok",
+                "ok": True,
+                "url": url,
+                "browser": "chrome",
+                "cdp": False,
+                "method": "chrome_process",
+            }
+        subprocess.Popen(["cmd", "/c", "start", "", "chrome", url], shell=False)
+        return {
+            "status": "ok",
+            "ok": True,
+            "url": url,
+            "browser": "chrome",
+            "cdp": False,
+            "method": "chrome_start",
+        }
+
+    if target == "firefox":
+        firefox_exe = _find_browser_exe("firefox")
+        if firefox_exe:
+            subprocess.Popen([firefox_exe, url], shell=False)
+            return {
+                "status": "ok",
+                "ok": True,
+                "url": url,
+                "browser": "firefox",
+                "cdp": False,
+                "method": "firefox_process",
+            }
+        subprocess.Popen(["cmd", "/c", "start", "", "firefox", url], shell=False)
+        return {
+            "status": "ok",
+            "ok": True,
+            "url": url,
+            "browser": "firefox",
+            "cdp": False,
+            "method": "firefox_start",
+        }
+
+    chrome_exe = _find_browser_exe("chrome")
     if chrome_exe:
         subprocess.Popen([chrome_exe, url], shell=False)
         return {
             "status": "ok",
+            "ok": True,
             "url": url,
+            "browser": "chrome",
             "cdp": False,
             "method": "chrome_process",
             "note": (
@@ -46,7 +188,9 @@ def _open_url_in_system_browser_sync(url: str, new_tab: bool = False) -> dict[st
     opened = webbrowser.open(url, new=2 if new_tab else 0)
     return {
         "status": "ok" if opened else "error",
+        "ok": bool(opened),
         "url": url,
+        "browser": "default",
         "cdp": False,
         "method": "webbrowser_open",
         "note": (
@@ -137,9 +281,10 @@ class BrowserController:
         self,
         url: str,
         new_tab: bool = False,
+        browser: str = "default",
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
-        """Navigate to a URL via Chrome CDP, or open directly in the user's Chrome/default browser."""
+        """Navigate to a URL via matching CDP browser, or launch the requested browser directly."""
         if cancel_event is not None and cancel_event.is_set():
             raise ActionCancelledError("Cancelled before open_url.")
 
@@ -147,13 +292,22 @@ class BrowserController:
         if cleaned_url and "://" not in cleaned_url:
             cleaned_url = f"https://{cleaned_url}"
 
+        target_browser = normalize_browser_name(browser)
+
         async with self._lock:
-            page = await self._try_connect_cdp()
+            page: Page | None = None
+            if target_browser == "default":
+                page = await self._try_connect_cdp()
+            elif target_browser in {"chrome", "edge"}:
+                if await asyncio.to_thread(_cdp_matches_browser_sync, self.cdp_url, target_browser):
+                    page = await self._try_connect_cdp()
+
             if page is None:
                 return await asyncio.to_thread(
                     _open_url_in_system_browser_sync,
                     cleaned_url,
                     new_tab,
+                    target_browser,
                 )
 
             if new_tab and self._context is not None:
@@ -164,8 +318,10 @@ class BrowserController:
             await page.goto(cleaned_url, wait_until="domcontentloaded", timeout=20000)
             return {
                 "status": "ok",
+                "ok": True,
                 "url": page.url,
                 "title": await page.title(),
+                "browser": target_browser,
                 "cdp": True,
             }
 

@@ -226,7 +226,7 @@ class TestPlannerDetailAndDelegationHandoff(unittest.IsolatedAsyncioTestCase):
         events: list[dict] = []
         cancel_event = asyncio.Event()
 
-        async def _cancel_during_snapshot() -> bytes:
+        async def _cancel_during_snapshot(**_kwargs) -> bytes:
             cancel_event.set()
             return b"jpeg"
 

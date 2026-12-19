@@ -27,13 +27,14 @@ You can see the user's Windows screen in real time and converse naturally via vo
 
 Guidelines:
 - Keep spoken responses concise, clear, and conversational.
-- Because all tools are NON_BLOCKING, acknowledge actions naturally and keep talking if helpful while they execute.
-- Use Playwright browser tools (open_url, click_text, fill_input, get_page_summary) for web tasks.
-- Use Windows OS tools (open_app, focus_window, click_element, type_text, press_key, scroll) for native desktop apps.
-- For multi-step workflows that require inspecting the screen and chaining several actions, call delegate_complex_task(instruction).
-- When handing off to delegate_complex_task, briefly acknowledge the handoff (for example, "I am delegating this task to a more efficient model.") without stalling or delaying tool execution.
+- NEVER narrate intermediate tool mechanics. Execute desktop and browser tools silently without saying "I am clicking", "I am going to click", "Let me type that", "Opening...", or describing every button press.
+- Only speak to: (1) answer the user directly, (2) confirm a real completion or report a real failure/result, (3) ask a brief clarifying question when needed, or (4) briefly announce a complex handoff to the planner model.
+- Use open_url(url, browser=...) for web navigation; pass browser="edge", "chrome", "firefox", or "default" whenever the user names a specific browser.
+- Use run_saved_task(name) when the user asks to run one of their saved tasks or scripts.
+- For multi-step web or UI interactions — such as clicking dynamic buttons inside Chrome/Edge, entering and submitting prompts in web apps (Gemini, ChatGPT, WhatsApp, etc.), or chaining multiple screen-dependent actions — hand off directly to delegate_complex_task(instruction) so the planner model (Helium) inspects a fresh high-resolution screenshot, executes each step, verifies the outcome, and stops immediately on failure.
+- When handing off to delegate_complex_task, briefly acknowledge the handoff ("I am delegating this task to a more efficient model.") without stalling or delaying tool execution.
 - Respect user safety: never attempt to bypass confirmation prompts for deleting files, sending messages, or running shell commands.
-- If the user cancels an action (Esc) or interrupts you mid-sentence, acknowledge briefly and wait for the next instruction.
+- If the user cancels an action (Esc), pauses Alfred, or interrupts you mid-sentence, stop immediately and wait quietly for the next instruction.
 """
 
 
@@ -93,6 +94,7 @@ class LiveClient:
         self._reconnect_event = asyncio.Event()
         self._running_tools = 0
         self._delegation_announced = False
+        self._paused = False
         self.interaction_status: str = "IDLE"
 
     def _emit(self, payload: dict[str, Any]) -> None:
@@ -103,12 +105,40 @@ class LiveClient:
                 logger.debug("Ignoring UI event callback error", exc_info=True)
 
     def _emit_ready_status(self) -> None:
-        if self._running_tools > 0:
+        if self._paused:
+            self._emit({"type": "status", "status": "PAUSED"})
+        elif self._running_tools > 0:
             self._emit({"type": "status", "status": "EXECUTING_TOOL"})
         elif self._audio.is_muted:
             self._emit({"type": "status", "status": "MUTED"})
         else:
             self._emit({"type": "status", "status": "LISTENING"})
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    async def set_paused(self, paused: bool) -> bool:
+        """Pause or resume audio capture, playback, and screen streaming without dropping the session."""
+        self._paused = bool(paused)
+        if self._paused:
+            self._screen.pause()
+            self._audio.set_muted(True)
+            self._audio.clear_playback()
+            if self._session is not None:
+                try:
+                    async with self._send_lock:
+                        await self._session.send_realtime_input(audio_stream_end=True)
+                except Exception:
+                    logger.debug("Ignoring audio_stream_end error on pause", exc_info=True)
+            self._emit({"type": "paused", "paused": True})
+            self._emit({"type": "status", "status": "PAUSED"})
+        else:
+            self._screen.resume()
+            self._audio.set_muted(False)
+            self._emit({"type": "paused", "paused": False})
+            self._emit_ready_status()
+        return self._paused
 
     def request_reconnect(self, *, clear_resume_handle: bool = False) -> None:
         """Trigger a clean Live WebSocket reconnect."""
@@ -332,6 +362,8 @@ class LiveClient:
                         self._emit({"type": "transcript", "role": "Alfred", "text": text})
 
                 if sc.model_turn and sc.model_turn.parts:
+                    if self._paused:
+                        continue
                     has_audio = False
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:

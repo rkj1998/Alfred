@@ -65,6 +65,7 @@ class AlfredConfig:
     audio_output_device: int | str | None = None
     half_duplex: bool = True
     start_minimized: bool = False
+    auto_start_on_summon: bool = True
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
@@ -136,6 +137,7 @@ def load_config(env_file: str | Path | None = None, *, override: bool = False) -
         audio_output_device=_parse_optional_device(os.getenv("AUDIO_OUTPUT_DEVICE")),
         half_duplex=_parse_bool(os.getenv("HALF_DUPLEX"), default=True),
         start_minimized=_parse_bool(os.getenv("START_MINIMIZED"), default=False),
+        auto_start_on_summon=_parse_bool(os.getenv("AUTO_START_ON_SUMMON"), default=True),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )
 
@@ -167,6 +169,9 @@ def read_raw_env_settings(env_file: str | Path | None = None) -> dict[str, str]:
         "START_MINIMIZED": "true"
         if _parse_bool(_get("START_MINIMIZED", "false"), default=False)
         else "false",
+        "AUTO_START_ON_SUMMON": "true"
+        if _parse_bool(_get("AUTO_START_ON_SUMMON", "true"), default=True)
+        else "false",
     }
 
 
@@ -195,6 +200,7 @@ def save_config_to_env(
         if config.audio_output_device is None
         else str(config.audio_output_device),
         "START_MINIMIZED": "true" if config.start_minimized else "false",
+        "AUTO_START_ON_SUMMON": "true" if config.auto_start_on_summon else "false",
     }
     for key, value in updates.items():
         set_key(str(env_path), key, value, quote_mode="auto")

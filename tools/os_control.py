@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 from typing import Any
 
 import pyautogui
@@ -15,6 +16,7 @@ import pyperclip
 from tools.safety import (
     ActionCancelledError,
     SafetyGuard,
+    WindowVerificationError,
     get_foreground_hwnd,
     get_window_title,
 )
@@ -176,25 +178,39 @@ def _click_uia_sync(target: str, hwnd: int, double_click: bool = False) -> dict[
         return None
 
 
-def _type_text_sync(text: str, press_enter: bool = False) -> None:
-    """Type ASCII text directly or paste Unicode text via clipboard."""
-    if text.isascii():
-        pyautogui.write(text, interval=0.015)
-    else:
+CLIPBOARD_PASTE_THRESHOLD = 15
+
+
+def should_use_clipboard_paste(text: str) -> bool:
+    """Use clipboard paste for long, multiline, or non-ASCII text to prevent dropped characters."""
+    return len(text) > CLIPBOARD_PASTE_THRESHOLD or "\n" in text or "\r" in text or not text.isascii()
+
+
+def _type_text_sync(text: str, press_enter: bool = False) -> str:
+    """Type short ASCII text directly, or paste long/multiline/Unicode text via clipboard."""
+    if should_use_clipboard_paste(text):
         previous = ""
         try:
             previous = pyperclip.paste()
         except Exception:
             pass
         pyperclip.copy(text)
+        time.sleep(0.04)
         pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.05)
         if previous:
             try:
                 pyperclip.copy(previous)
             except Exception:
                 pass
+        method = "clipboard_paste"
+    else:
+        pyautogui.write(text, interval=0.015)
+        method = "pyautogui_write"
     if press_enter:
+        time.sleep(0.03)
         pyautogui.press("enter")
+    return method
 
 
 def _press_key_sync(keys: str) -> None:
@@ -305,7 +321,17 @@ class OSController:
         if cancel_event is not None and cancel_event.is_set():
             raise ActionCancelledError("Cancelled before click_element.")
 
-        hwnd = await self._ensure_window(window_title, cancel_event)
+        try:
+            hwnd = await self._ensure_window(window_title, cancel_event)
+        except (WindowVerificationError, RuntimeError) as exc:
+            return {"status": "error", "ok": False, "error": str(exc)}
+
+        if not hwnd:
+            return {
+                "status": "error",
+                "ok": False,
+                "error": "No verified foreground window is active for click_element.",
+            }
 
         if target.strip():
             uia_result = await asyncio.to_thread(
@@ -315,17 +341,31 @@ class OSController:
                 double_click,
             )
             if uia_result is not None:
-                return {**uia_result, "hwnd": hwnd, "window_title": get_window_title(hwnd)}
+                return {
+                    **uia_result,
+                    "ok": True,
+                    "hwnd": hwnd,
+                    "window_title": get_window_title(hwnd),
+                }
 
         if x is not None and y is not None:
             if cancel_event is not None and cancel_event.is_set():
                 raise ActionCancelledError("Cancelled before coordinate fallback click.")
+            try:
+                await self.safety.wait_and_verify_window(
+                    expected_hwnd=hwnd,
+                    settle=False,
+                    cancel_event=cancel_event,
+                )
+            except WindowVerificationError as exc:
+                return {"status": "error", "ok": False, "error": str(exc)}
             if double_click:
                 await asyncio.to_thread(pyautogui.doubleClick, int(x), int(y))
             else:
                 await asyncio.to_thread(pyautogui.click, int(x), int(y))
             return {
                 "status": "ok",
+                "ok": True,
                 "method": "pyautogui_coordinates",
                 "x": int(x),
                 "y": int(y),
@@ -335,6 +375,7 @@ class OSController:
 
         return {
             "status": "error",
+            "ok": False,
             "error": (
                 f"Could not find UI Automation element {target!r} in "
                 f"{get_window_title(hwnd)!r} and no fallback (x, y) coordinates were provided."
@@ -352,10 +393,28 @@ class OSController:
         if cancel_event is not None and cancel_event.is_set():
             raise ActionCancelledError("Cancelled before type_text.")
 
-        hwnd = await self._ensure_window(window_title, cancel_event)
-        await asyncio.to_thread(_type_text_sync, text, press_enter)
+        try:
+            hwnd = await self._ensure_window(window_title, cancel_event)
+            await self.safety.wait_and_verify_window(
+                expected_hwnd=hwnd,
+                settle=False,
+                cancel_event=cancel_event,
+            )
+        except (WindowVerificationError, RuntimeError) as exc:
+            return {"status": "error", "ok": False, "error": str(exc)}
+
+        if not hwnd:
+            return {
+                "status": "error",
+                "ok": False,
+                "error": "No verified foreground window is active for type_text.",
+            }
+
+        method = await asyncio.to_thread(_type_text_sync, text, press_enter)
         return {
             "status": "ok",
+            "ok": True,
+            "method": method,
             "typed_chars": len(text),
             "pressed_enter": press_enter,
             "hwnd": hwnd,

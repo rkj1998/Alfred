@@ -11,6 +11,7 @@ from google.genai import types
 from tools.browser import BrowserController
 from tools.os_control import OSController
 from tools.safety import ActionCancelledError, SafetyGuard, WindowVerificationError
+from workflows import WorkflowStore, execute_script_task
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,10 @@ def build_tool_declarations() -> list[types.FunctionDeclaration]:
         ),
         types.FunctionDeclaration(
             name="open_url",
-            description="Open a URL in Chrome via Playwright/CDP (preferred for all web navigation).",
+            description=(
+                "Open a URL in the requested browser ('default', 'chrome', 'edge', or 'firefox'). "
+                "Uses Playwright/CDP only if the matching browser's debugging port is active."
+            ),
             behavior=types.Behavior.NON_BLOCKING,
             parameters={
                 "type": "OBJECT",
@@ -154,6 +158,11 @@ def build_tool_declarations() -> list[types.FunctionDeclaration]:
                     "new_tab": {
                         "type": "BOOLEAN",
                         "description": "Open in a new browser tab instead of the current tab.",
+                    },
+                    "browser": {
+                        "type": "STRING",
+                        "enum": ["default", "chrome", "edge", "firefox"],
+                        "description": "Target browser ('default', 'chrome', 'edge', or 'firefox').",
                     },
                 },
                 "required": ["url"],
@@ -212,9 +221,9 @@ def build_tool_declarations() -> list[types.FunctionDeclaration]:
         types.FunctionDeclaration(
             name="delegate_complex_task",
             description=(
-                "Delegate a multi-step desktop or web workflow to Alfred's reasoning planner. "
-                "Captures a fresh screenshot and window state, plans atomic steps, executes them "
-                "sequentially with safety checks, and reports progress."
+                "Delegate a multi-step desktop or web workflow to Alfred's reasoning planner (Helium). "
+                "Captures a fresh high-resolution screenshot and window state, plans atomic steps, "
+                "executes them sequentially with safety checks, and stops immediately on failure."
             ),
             behavior=types.Behavior.NON_BLOCKING,
             parameters={
@@ -226,6 +235,23 @@ def build_tool_declarations() -> list[types.FunctionDeclaration]:
                     }
                 },
                 "required": ["instruction"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="run_saved_task",
+            description=(
+                "Run a user-defined saved task or PowerShell script from workflows.json by name."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "name": {
+                        "type": "STRING",
+                        "description": "Name of the saved task or script to run.",
+                    }
+                },
+                "required": ["name"],
             },
         ),
     ]
@@ -240,11 +266,13 @@ class ToolRegistry:
         browser_controller: BrowserController,
         safety_guard: SafetyGuard,
         planner_handler: PlannerHandler | None = None,
+        workflow_store: WorkflowStore | None = None,
     ) -> None:
         self.os = os_controller
         self.browser = browser_controller
         self.safety = safety_guard
         self._planner_handler = planner_handler
+        self._workflow_store = workflow_store
 
         # Each action gets the current generation's cancel_event; Esc triggers it and swaps in a fresh event.
         self._current_cancel_event = asyncio.Event()
@@ -252,6 +280,9 @@ class ToolRegistry:
 
     def set_planner_handler(self, handler: PlannerHandler) -> None:
         self._planner_handler = handler
+
+    def set_workflow_store(self, store: WorkflowStore | None) -> None:
+        self._workflow_store = store
 
     def register_task(self, call_id: str, task: asyncio.Task[Any]) -> None:
         self._active_tasks[call_id] = task
@@ -350,6 +381,7 @@ class ToolRegistry:
             return await self.browser.open_url(
                 url=str(args["url"]),
                 new_tab=bool(args.get("new_tab", False)),
+                browser=str(args.get("browser", "default")),
                 cancel_event=active_cancel,
             )
         if tool_name == "click_text":
@@ -384,10 +416,15 @@ class ToolRegistry:
         try:
             if tool_name == "delegate_complex_task":
                 if self._planner_handler is None:
-                    return {"status": "error", "error": "Task planner is not configured."}
+                    return {"status": "error", "ok": False, "error": "Task planner is not configured."}
                 return await self._planner_handler(
                     str(args["instruction"]),
                     cancel_event,
+                )
+            if tool_name == "run_saved_task":
+                return await self._execute_saved_task(
+                    str(args.get("name", "")),
+                    cancel_event=cancel_event,
                 )
             return await self.execute_atomic(
                 tool_name,
@@ -401,7 +438,47 @@ class ToolRegistry:
             return {"status": "window_mismatch", "error": str(exc)}
         except Exception as exc:
             logger.exception("Tool '%s' failed", tool_name)
-            return {"status": "error", "error": str(exc)}
+            return {"status": "error", "ok": False, "error": str(exc)}
+
+    async def _execute_saved_task(
+        self,
+        name: str,
+        *,
+        cancel_event: asyncio.Event,
+    ) -> dict[str, Any]:
+        store = self._workflow_store or WorkflowStore()
+        task = store.get_task(name)
+        if task is None:
+            available = [t.name for t in store.list_tasks()]
+            return {
+                "status": "error",
+                "ok": False,
+                "error": f"Saved task {name!r} was not found.",
+                "available_tasks": available,
+            }
+
+        if task.type == "instruction":
+            if self._planner_handler is None:
+                return {
+                    "status": "error",
+                    "ok": False,
+                    "task_name": task.name,
+                    "task_type": "instruction",
+                    "error": "Task planner is not configured.",
+                }
+            plan_result = await self._planner_handler(task.content, cancel_event)
+            return {
+                **plan_result,
+                "task_name": task.name,
+                "task_type": "instruction",
+            }
+
+        script_result = await execute_script_task(task.content, cancel_event=cancel_event)
+        return {
+            **script_result,
+            "task_name": task.name,
+            "task_type": "script",
+        }
 
 
 __all__ = [

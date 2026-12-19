@@ -30,6 +30,7 @@ class TestToolRegistryAndLiveConfig(unittest.IsolatedAsyncioTestCase):
             "fill_input",
             "get_page_summary",
             "delegate_complex_task",
+            "run_saved_task",
         }
         self.assertEqual(names, expected)
         for decl in declarations:

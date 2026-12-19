@@ -21,6 +21,7 @@ from live_client import LiveClient
 from planner import TaskPlanner
 from screen_stream import ScreenStreamer
 from tools import BrowserController, OSController, SafetyGuard, ToolRegistry
+from workflows import WorkflowStore, default_workflows_path
 
 logger = logging.getLogger("alfred")
 
@@ -42,6 +43,7 @@ async def run_alfred(
     on_ready: Callable[[AudioIO, ToolRegistry, LiveClient], None] | None = None,
     install_signal_handlers: bool = True,
     register_hotkeys: bool = True,
+    workflows_path: str | Path | None = None,
 ) -> None:
     """Wire all Alfred subsystems, register global hotkeys, and run until stop_event is set."""
     loop = asyncio.get_running_loop()
@@ -86,10 +88,12 @@ async def run_alfred(
         half_duplex=config.half_duplex,
     )
 
+    workflow_store = WorkflowStore(path=workflows_path or default_workflows_path())
     tool_registry = ToolRegistry(
         os_controller=os_controller,
         browser_controller=browser_controller,
         safety_guard=safety,
+        workflow_store=workflow_store,
     )
 
     planner = TaskPlanner(
@@ -192,6 +196,7 @@ class AlfredBackgroundRunner:
         initial_config: AlfredConfig | None = None,
         *,
         initial_muted: bool = False,
+        env_file: str | Path | None = None,
     ) -> None:
         self.event_queue: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self._lock = threading.Lock()
@@ -202,6 +207,8 @@ class AlfredBackgroundRunner:
         self._pending_config: AlfredConfig | None = initial_config
         self._config_changed = threading.Event()
         self._desired_muted = bool(initial_muted)
+        self._paused = False
+        self._workflows_path = default_workflows_path(env_file)
 
         self._audio_io: AudioIO | None = None
         self._tool_registry: ToolRegistry | None = None
@@ -233,7 +240,10 @@ class AlfredBackgroundRunner:
             self._tool_registry = tool_registry
             self._live_client = live_client
             desired_muted = self._desired_muted
-        if desired_muted:
+            desired_paused = self._paused
+        if desired_paused:
+            asyncio.create_task(live_client.set_paused(True))
+        elif desired_muted:
             audio_io.set_muted(True)
 
     def _thread_main(self) -> None:
@@ -275,6 +285,7 @@ class AlfredBackgroundRunner:
                     on_ready=self._on_session_ready,
                     install_signal_handlers=False,
                     register_hotkeys=False,
+                    workflows_path=self._workflows_path,
                 )
             except Exception as exc:
                 logger.exception("Background Alfred session crashed")
@@ -312,6 +323,81 @@ class AlfredBackgroundRunner:
         if audio is None:
             return 0.0, 0.0
         return audio.input_level, audio.output_level
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def pause_agent(self) -> int:
+        """Cancel all active actions, mute mic, and pause audio/screen streaming."""
+        with self._lock:
+            self._paused = True
+            self._desired_muted = True
+            loop = self._loop
+            registry = self._tool_registry
+            live = self._live_client
+            audio = self._audio_io
+
+        cancelled = 0
+        if loop is not None and not loop.is_closed():
+            if registry is not None:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._cancel_on_loop(registry),
+                    loop,
+                )
+                try:
+                    cancelled = int(fut.result(timeout=1.0))
+                except Exception:
+                    cancelled = 0
+            if live is not None:
+                asyncio.run_coroutine_threadsafe(live.set_paused(True), loop)
+        if audio is not None:
+            audio.set_muted(True)
+            audio.clear_playback()
+        self._emit({"type": "paused", "paused": True})
+        self._emit({"type": "status", "status": "PAUSED"})
+        return cancelled
+
+    def resume_agent(self) -> None:
+        """Resume audio/screen streaming and unmute mic from PAUSED state."""
+        with self._lock:
+            self._paused = False
+            self._desired_muted = False
+            loop = self._loop
+            live = self._live_client
+            audio = self._audio_io
+
+        if loop is not None and live is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(live.set_paused(False), loop)
+        elif audio is not None:
+            audio.set_muted(False)
+        self._emit({"type": "paused", "paused": False})
+
+    def run_saved_task(self, name: str) -> bool:
+        """Trigger a saved task by name on the background asyncio loop."""
+        with self._lock:
+            loop = self._loop
+            registry = self._tool_registry
+        if loop is None or registry is None or loop.is_closed():
+            return False
+
+        async def _run() -> None:
+            self._emit({"type": "log", "message": f"▶ Running saved task: {name}"})
+            result = await registry.execute_tool("run_saved_task", {"name": name})
+            status = result.get("status", "ok")
+            if status == "ok":
+                self._emit({"type": "log", "message": f"✓ Saved task '{name}' completed."})
+            else:
+                self._emit(
+                    {
+                        "type": "log",
+                        "message": f"✗ Saved task '{name}' failed: {result.get('error', status)}",
+                    }
+                )
+
+        asyncio.run_coroutine_threadsafe(_run(), loop)
+        return True
 
     def cancel_actions(self) -> int:
         with self._lock:
@@ -386,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         _configure_logging(config.log_level)
         try:
-            asyncio.run(run_alfred(config))
+            asyncio.run(run_alfred(config, workflows_path=default_workflows_path(env_path)))
         except KeyboardInterrupt:
             pass
         return 0
@@ -407,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     runner = AlfredBackgroundRunner(
         initial_config=initial_config,
         initial_muted=start_minimized,
+        env_file=env_path,
     )
     runner.start()
 
