@@ -16,7 +16,7 @@ import keyboard
 from google import genai
 
 from audio_io import AudioIO
-from config import AlfredConfig, load_config
+from config import AlfredConfig, default_env_path, load_config
 from live_client import LiveClient
 from planner import TaskPlanner
 from screen_stream import ScreenStreamer
@@ -41,6 +41,7 @@ async def run_alfred(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_ready: Callable[[AudioIO, ToolRegistry, LiveClient], None] | None = None,
     install_signal_handlers: bool = True,
+    register_hotkeys: bool = True,
 ) -> None:
     """Wire all Alfred subsystems, register global hotkeys, and run until stop_event is set."""
     loop = asyncio.get_running_loop()
@@ -72,7 +73,7 @@ async def run_alfred(
 
     def _on_mute_change(muted: bool) -> None:
         state = "MUTED" if muted else "LIVE"
-        logger.info("[Hotkey Ctrl+Space] Microphone is now %s", state)
+        logger.info("Microphone is now %s", state)
         _emit({"type": "mute", "muted": muted})
         if live_client_ref:
             asyncio.create_task(live_client_ref[0].notify_mute_changed(muted))
@@ -128,18 +129,19 @@ async def run_alfred(
         loop.call_soon_threadsafe(_cancel)
 
     hotkey_handles: list[Any] = []
-    try:
-        hotkey_handles.append(
-            keyboard.add_hotkey("ctrl+space", _handle_mute_hotkey, suppress=False)
-        )
-        hotkey_handles.append(
-            keyboard.add_hotkey("esc", _handle_cancel_hotkey, suppress=False)
-        )
-        logger.info(
-            "Global hotkeys active: [Ctrl+Space] Mute/Unmute Mic | [Esc] Cancel Desktop Actions | [Ctrl+C] Quit"
-        )
-    except Exception as exc:
-        logger.warning("Could not register global hotkeys (%s). Continuing without hotkeys.", exc)
+    if register_hotkeys:
+        try:
+            hotkey_handles.append(
+                keyboard.add_hotkey("ctrl+space", _handle_mute_hotkey, suppress=False)
+            )
+            hotkey_handles.append(
+                keyboard.add_hotkey("esc", _handle_cancel_hotkey, suppress=False)
+            )
+            logger.info(
+                "Global hotkeys active: [Ctrl+Space] Mute/Unmute Mic | [Esc] Cancel Desktop Actions | [Ctrl+C] Quit"
+            )
+        except Exception as exc:
+            logger.warning("Could not register global hotkeys (%s). Continuing without hotkeys.", exc)
 
     if install_signal_handlers:
         def _request_shutdown(*_args: Any) -> None:
@@ -184,7 +186,12 @@ async def run_alfred(
 class AlfredBackgroundRunner:
     """Runs Alfred's asyncio orchestrator in a background daemon thread for the desktop UI."""
 
-    def __init__(self, initial_config: AlfredConfig | None = None) -> None:
+    def __init__(
+        self,
+        initial_config: AlfredConfig | None = None,
+        *,
+        initial_muted: bool = False,
+    ) -> None:
         self.event_queue: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -193,6 +200,7 @@ class AlfredBackgroundRunner:
         self._shutdown_requested = threading.Event()
         self._pending_config: AlfredConfig | None = initial_config
         self._config_changed = threading.Event()
+        self._desired_muted = bool(initial_muted)
 
         self._audio_io: AudioIO | None = None
         self._tool_registry: ToolRegistry | None = None
@@ -223,6 +231,9 @@ class AlfredBackgroundRunner:
             self._audio_io = audio_io
             self._tool_registry = tool_registry
             self._live_client = live_client
+            desired_muted = self._desired_muted
+        if desired_muted:
+            audio_io.set_muted(True)
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
@@ -262,6 +273,7 @@ class AlfredBackgroundRunner:
                     on_event=self._emit,
                     on_ready=self._on_session_ready,
                     install_signal_handlers=False,
+                    register_hotkeys=False,
                 )
             except Exception as exc:
                 logger.exception("Background Alfred session crashed")
@@ -274,12 +286,24 @@ class AlfredBackgroundRunner:
                     self._tool_registry = None
                     self._live_client = None
 
+    def set_muted(self, muted: bool) -> bool:
+        with self._lock:
+            self._desired_muted = bool(muted)
+            audio = self._audio_io
+        if audio is None:
+            return bool(muted)
+        return audio.set_muted(bool(muted))
+
     def toggle_mute(self) -> bool:
         with self._lock:
             audio = self._audio_io
-        if audio is None:
-            return False
-        return audio.toggle_mute()
+            if audio is None:
+                self._desired_muted = not self._desired_muted
+                return self._desired_muted
+        muted = audio.toggle_mute()
+        with self._lock:
+            self._desired_muted = muted
+        return muted
 
     def get_audio_levels(self) -> tuple[float, float]:
         """Return lock-free (input_level, output_level) floats in [0.0, 1.0]."""
@@ -343,7 +367,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--env-file",
-        default=".env",
+        default=str(default_env_path()),
         help="Path to the .env configuration file (default: .env).",
     )
     return parser.parse_args(argv)
@@ -378,15 +402,60 @@ def main(argv: list[str] | None = None) -> int:
 
     from ui import AlfredUI
 
-    runner = AlfredBackgroundRunner(initial_config=initial_config)
+    start_minimized = bool(initial_config.start_minimized) if initial_config is not None else False
+    runner = AlfredBackgroundRunner(
+        initial_config=initial_config,
+        initial_muted=start_minimized,
+    )
     runner.start()
 
-    app = AlfredUI(controller=runner, env_file=env_path)
+    app = AlfredUI(
+        controller=runner,
+        env_file=env_path,
+        start_minimized=start_minimized,
+    )
     if startup_error:
         app.set_status("Error")
         app.append_log(f"Config needed: {startup_error}")
         app.append_log("Click the gear icon (⚙) to enter GEMINI_API_KEY and Save & Reconnect.")
-    app.run()
+
+    gui_hotkeys: list[Any] = []
+    try:
+        gui_hotkeys.append(
+            keyboard.add_hotkey(
+                "ctrl+space",
+                lambda: app.root.after(0, app.toggle_bar_visibility),
+                suppress=False,
+            )
+        )
+        gui_hotkeys.append(
+            keyboard.add_hotkey(
+                "esc",
+                lambda: app.root.after(0, app.handle_escape_hotkey),
+                suppress=False,
+            )
+        )
+        gui_hotkeys.append(
+            keyboard.add_hotkey(
+                "ctrl+shift+m",
+                lambda: app.root.after(0, app.handle_mute_hotkey),
+                suppress=False,
+            )
+        )
+        logger.info(
+            "Global hotkeys active: [Ctrl+Space] Show/Hide Alfred | [Ctrl+Shift+M] Mute/Unmute | [Esc] Cancel/Hide"
+        )
+    except Exception as exc:
+        logger.warning("Could not register GUI global hotkeys (%s).", exc)
+
+    try:
+        app.run()
+    finally:
+        for handle in gui_hotkeys:
+            try:
+                keyboard.remove_hotkey(handle)
+            except Exception:
+                pass
     return 0
 
 

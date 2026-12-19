@@ -34,6 +34,10 @@ class _DummyController:
         self.muted = not self.muted
         return self.muted
 
+    def set_muted(self, muted: bool) -> bool:
+        self.muted = bool(muted)
+        return self.muted
+
     def cancel_actions(self) -> int:
         self.cancelled_calls += 1
         return 2
@@ -62,6 +66,7 @@ class TestUIAndEnvPersistence(unittest.TestCase):
                 focus_settle_ms=350,
                 audio_input_device=2,
                 audio_output_device=5,
+                start_minimized=True,
             )
             with patch.dict(os.environ, {}, clear=True):
                 save_config_to_env(cfg, env_path)
@@ -74,6 +79,7 @@ class TestUIAndEnvPersistence(unittest.TestCase):
                 self.assertEqual(raw["LIVE_MODEL"], "gemini-4-live")
                 self.assertEqual(raw["AUDIO_INPUT_DEVICE"], "2")
                 self.assertEqual(raw["AUDIO_OUTPUT_DEVICE"], "5")
+                self.assertEqual(raw["START_MINIMIZED"], "true")
 
                 loaded = load_config(env_file=env_path, override=True)
                 self.assertEqual(loaded.gemini_api_key, "sk-test-secret-123")
@@ -85,6 +91,7 @@ class TestUIAndEnvPersistence(unittest.TestCase):
                 self.assertEqual(loaded.focus_settle_ms, 350)
                 self.assertEqual(loaded.audio_input_device, 2)
                 self.assertEqual(loaded.audio_output_device, 5)
+                self.assertTrue(loaded.start_minimized)
 
     def test_device_parsing_and_matching(self) -> None:
         self.assertIsNone(parse_device_selection(DEFAULT_AUDIO_LABEL))
@@ -131,13 +138,29 @@ class TestUIAndEnvPersistence(unittest.TestCase):
                 self.assertEqual(short_planner_label("gemini-4-helium"), "Helium")
                 self.assertEqual(short_planner_label("gemini-4-hydrogen"), "Hydrogen")
 
-                # Verify 60 FPS loop pauses when hidden to tray and resumes when shown
+                # Verify 60 FPS loop pauses & mic mutes when hidden to tray, and resumes & unmutes when shown
                 self.assertTrue(app._anim_running)
                 app.hide_bar()
                 self.assertFalse(app._anim_running)
                 self.assertIsNone(app._anim_after_id)
+                self.assertTrue(controller.muted)
+                self.assertFalse(app.is_bar_visible())
+
+                # Ctrl+Shift+M does not toggle mute while hidden
+                app.handle_mute_hotkey()
+                self.assertTrue(controller.muted)
+
+                # Show bar resumes animation and unmutes mic
                 app.show_bar()
                 self.assertTrue(app._anim_running)
+                self.assertFalse(controller.muted)
+                self.assertTrue(app.is_bar_visible())
+
+                # Ctrl+Shift+M toggles mute when visible
+                app.handle_mute_hotkey()
+                self.assertTrue(controller.muted)
+                app.handle_mute_hotkey()
+                self.assertFalse(controller.muted)
 
                 app.set_muted_visual(True)
                 app.append_log("You: Open Notepad")
@@ -146,6 +169,16 @@ class TestUIAndEnvPersistence(unittest.TestCase):
                 self.assertTrue(app._log_expanded)
                 app._on_stop_clicked()
                 self.assertEqual(controller.cancelled_calls, 1)
+
+                # Esc cancels active actions first; if none are active, hides bar to tray
+                app.handle_escape_hotkey()
+                self.assertEqual(controller.cancelled_calls, 2)
+                self.assertTrue(app.is_bar_visible())
+
+                controller.cancel_actions = lambda: 0  # type: ignore[method-assign]
+                app.handle_escape_hotkey()
+                self.assertFalse(app.is_bar_visible())
+                self.assertTrue(controller.muted)
             finally:
                 app.quit_app()
             self.assertTrue(controller.shutdown_called)

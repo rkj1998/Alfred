@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -31,6 +32,20 @@ def _parse_bool(value: str | None, default: bool = True) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def resource_path(relative_path: str | Path) -> Path:
+    """Resolve bundled asset path for both source runs and PyInstaller onefile (_MEIPASS)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    base_dir = Path(meipass) if meipass else Path(__file__).resolve().parent
+    return base_dir / relative_path
+
+
+def default_env_path() -> Path:
+    """Resolve .env next to the executable when frozen, or in the current directory."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / ".env"
+    return Path(".env")
+
+
 @dataclass(frozen=True)
 class AlfredConfig:
     """Runtime settings for Alfred loaded from environment variables."""
@@ -49,6 +64,7 @@ class AlfredConfig:
     audio_input_device: int | str | None = None
     audio_output_device: int | str | None = None
     half_duplex: bool = True
+    start_minimized: bool = False
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
@@ -97,7 +113,11 @@ def load_config(env_file: str | Path | None = None, *, override: bool = False) -
     if env_file is not None:
         load_dotenv(dotenv_path=env_file, override=override)
     else:
-        load_dotenv(override=override)
+        default_env = default_env_path()
+        if default_env.exists():
+            load_dotenv(dotenv_path=default_env, override=override)
+        else:
+            load_dotenv(override=override)
 
     return AlfredConfig(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
@@ -115,13 +135,14 @@ def load_config(env_file: str | Path | None = None, *, override: bool = False) -
         audio_input_device=_parse_optional_device(os.getenv("AUDIO_INPUT_DEVICE")),
         audio_output_device=_parse_optional_device(os.getenv("AUDIO_OUTPUT_DEVICE")),
         half_duplex=_parse_bool(os.getenv("HALF_DUPLEX"), default=True),
+        start_minimized=_parse_bool(os.getenv("START_MINIMIZED"), default=False),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )
 
 
-def read_raw_env_settings(env_file: str | Path = ".env") -> dict[str, str]:
+def read_raw_env_settings(env_file: str | Path | None = None) -> dict[str, str]:
     """Read raw settings from .env merged with environment defaults (never fails on missing API key)."""
-    env_path = Path(env_file)
+    env_path = Path(env_file) if env_file is not None else default_env_path()
     file_vals = {
         k: (v or "")
         for k, v in (dotenv_values(env_path).items() if env_path.exists() else [])
@@ -143,15 +164,18 @@ def read_raw_env_settings(env_file: str | Path = ".env") -> dict[str, str]:
         "FOCUS_SETTLE_MS": _get("FOCUS_SETTLE_MS", "300"),
         "AUDIO_INPUT_DEVICE": _get("AUDIO_INPUT_DEVICE", ""),
         "AUDIO_OUTPUT_DEVICE": _get("AUDIO_OUTPUT_DEVICE", ""),
+        "START_MINIMIZED": "true"
+        if _parse_bool(_get("START_MINIMIZED", "false"), default=False)
+        else "false",
     }
 
 
 def save_config_to_env(
     config: AlfredConfig,
-    env_file: str | Path = ".env",
+    env_file: str | Path | None = None,
 ) -> Path:
     """Persist AlfredConfig values to .env and update os.environ in-place."""
-    env_path = Path(env_file)
+    env_path = Path(env_file) if env_file is not None else default_env_path()
     if not env_path.exists():
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("", encoding="utf-8")
@@ -170,6 +194,7 @@ def save_config_to_env(
         "AUDIO_OUTPUT_DEVICE": ""
         if config.audio_output_device is None
         else str(config.audio_output_device),
+        "START_MINIMIZED": "true" if config.start_minimized else "false",
     }
     for key, value in updates.items():
         set_key(str(env_path), key, value, quote_mode="auto")

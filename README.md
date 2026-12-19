@@ -60,8 +60,9 @@ Copy-Item .env.example .env
 
 | Hotkey | Action |
 | :--- | :--- |
-| `Ctrl+Space` | Mute / unmute microphone (keeps the voice WebSocket open) |
-| `Esc` | Immediately cancel queued/running desktop & browser actions without closing the voice socket |
+| `Ctrl+Space` | Show / hide the floating bar (unmutes mic on show, mutes & pauses animation on hide) |
+| `Ctrl+Shift+M` | Mute / unmute microphone while the floating bar is visible |
+| `Esc` | Cancel active desktop/browser actions, or hide the bar to the system tray if idle |
 | `Ctrl+C` | Graceful shutdown (`--headless` mode) |
 
 ---

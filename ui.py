@@ -18,7 +18,10 @@ from PIL import Image, ImageDraw
 from config import (
     VALID_THINKING_LEVELS,
     AlfredConfig,
+    _parse_bool,
+    default_env_path,
     read_raw_env_settings,
+    resource_path,
     save_config_to_env,
 )
 
@@ -81,6 +84,7 @@ class BackendController(Protocol):
     event_queue: queue.SimpleQueue[dict[str, Any]]
 
     def toggle_mute(self) -> bool: ...
+    def set_muted(self, muted: bool) -> bool: ...
     def cancel_actions(self) -> int: ...
     def reload_config(self, config: AlfredConfig) -> None: ...
     def shutdown(self) -> None: ...
@@ -365,7 +369,16 @@ def match_device_label(raw_value: str, options: list[str]) -> str:
 
 
 def build_tray_icon_image(accent_hex: str = "#38BDF8") -> Image.Image:
-    """Render a crisp 64x64 dark-mode tray icon image using Pillow."""
+    """Load Alfred's bundled icon asset or fall back to a crisp 64x64 Pillow icon."""
+    for rel in ("assets/alfred.ico", "assets/alfred.png"):
+        icon_file = resource_path(rel)
+        if icon_file.exists():
+            try:
+                with Image.open(icon_file) as loaded:
+                    return loaded.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            except Exception:
+                logger.debug("Could not load tray icon %s", icon_file, exc_info=True)
+
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -391,7 +404,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self._on_save = on_save
 
         self.title("Alfred Settings")
-        self.geometry("500x610")
+        self.geometry("500x645")
         self.resizable(False, False)
         self.configure(fg_color="#111318")
         self.attributes("-topmost", True)
@@ -553,7 +566,20 @@ class SettingsWindow(ctk.CTkToplevel):
             button_color="#2B3140",
         )
         self.audio_out_combo.set(match_device_label(raw["AUDIO_OUTPUT_DEVICE"], out_devices))
-        self.audio_out_combo.pack(fill="x", pady=(0, 8))
+        self.audio_out_combo.pack(fill="x", pady=(0, 10))
+
+        # 8. Start Minimized toggle
+        self.start_minimized_var = tk.BooleanVar(
+            value=_parse_bool(raw.get("START_MINIMIZED"), default=False)
+        )
+        self.start_minimized_switch = ctk.CTkSwitch(
+            container,
+            text="Start Minimized to System Tray (START_MINIMIZED)",
+            variable=self.start_minimized_var,
+            text_color="#CBD5E1",
+            progress_color="#2563EB",
+        )
+        self.start_minimized_switch.pack(anchor="w", pady=(4, 8))
 
         self.error_label = ctk.CTkLabel(
             self,
@@ -618,6 +644,7 @@ class SettingsWindow(ctk.CTkToplevel):
                 focus_settle_ms=int(round(float(self.settle_slider.get()))),
                 audio_input_device=parse_device_selection(self.audio_in_combo.get()),
                 audio_output_device=parse_device_selection(self.audio_out_combo.get()),
+                start_minimized=bool(self.start_minimized_var.get()),
             )
         except ValueError as exc:
             self.error_label.configure(text=str(exc))
@@ -638,15 +665,16 @@ class AlfredUI:
     def __init__(
         self,
         controller: BackendController,
-        env_file: str | Path = ".env",
+        env_file: str | Path | None = None,
         *,
+        start_minimized: bool = False,
         enable_tray: bool = True,
     ) -> None:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self._controller = controller
-        self._env_file = Path(env_file)
+        self._env_file = Path(env_file) if env_file is not None else default_env_path()
         self._enable_tray = enable_tray
 
         self._muted = False
@@ -664,6 +692,7 @@ class AlfredUI:
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(fg_color="#111318")
+        self._apply_window_icon()
 
         screen_w = self.root.winfo_screenwidth()
         x_pos = max(20, (screen_w - self.BAR_WIDTH) // 2)
@@ -677,7 +706,18 @@ class AlfredUI:
 
         self.root.protocol("WM_DELETE_WINDOW", self.hide_bar)
         self.root.after(60, self._poll_events)
-        self._start_animation_loop()
+        if start_minimized:
+            self.hide_bar()
+        else:
+            self._start_animation_loop()
+
+    def _apply_window_icon(self) -> None:
+        ico_file = resource_path("assets/alfred.ico")
+        if ico_file.exists():
+            try:
+                self.root.iconbitmap(str(ico_file))
+            except Exception:
+                logger.debug("Could not set window iconbitmap", exc_info=True)
 
     def _build_layout(self) -> None:
         self._outer = ctk.CTkFrame(
@@ -920,6 +960,17 @@ class AlfredUI:
             self._log_btn.configure(text="▾")
             self.root.geometry(f"{self.BAR_WIDTH}x{self.COLLAPSED_HEIGHT}+{x}+{y}")
 
+    def _set_muted(self, muted: bool) -> None:
+        setter = getattr(self._controller, "set_muted", None)
+        if callable(setter):
+            actual = bool(setter(muted))
+        else:
+            if self._muted != muted:
+                actual = bool(self._controller.toggle_mute())
+            else:
+                actual = self._muted
+        self.set_muted_visual(actual)
+
     def _on_mute_clicked(self) -> None:
         muted = self._controller.toggle_mute()
         self.set_muted_visual(muted)
@@ -927,6 +978,19 @@ class AlfredUI:
     def _on_stop_clicked(self) -> None:
         cancelled = self._controller.cancel_actions()
         self.append_log(f"Cancelled {cancelled} active action(s)")
+
+    def handle_escape_hotkey(self) -> None:
+        """Cancel active actions, or hide the bar to the tray if nothing is running."""
+        cancelled = self._controller.cancel_actions()
+        if cancelled > 0:
+            self.append_log(f"[Esc] Cancelled {cancelled} active action(s)")
+        elif self.is_bar_visible():
+            self.hide_bar()
+
+    def handle_mute_hotkey(self) -> None:
+        """Toggle mic mute via Ctrl+Shift+M when the floating bar is visible."""
+        if self.is_bar_visible():
+            self._on_mute_clicked()
 
     def open_settings(self) -> None:
         if self._settings_win is not None and self._settings_win.winfo_exists():
@@ -947,18 +1011,27 @@ class AlfredUI:
         self.set_status("IDLE")
         self._controller.reload_config(new_config)
 
+    def is_bar_visible(self) -> bool:
+        return self.root.state() != "withdrawn"
+
     def show_bar(self) -> None:
         self.root.deiconify()
         self.root.attributes("-topmost", True)
         self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
         self._start_animation_loop()
+        self._set_muted(False)
 
     def hide_bar(self) -> None:
         self._stop_animation_loop()
         self.root.withdraw()
+        self._set_muted(True)
 
     def toggle_bar_visibility(self) -> None:
-        if self.root.state() == "withdrawn":
+        if not self.is_bar_visible():
             self.show_bar()
         else:
             self.hide_bar()
@@ -966,12 +1039,12 @@ class AlfredUI:
     def _start_tray(self) -> None:
         menu = pystray.Menu(
             pystray.MenuItem(
-                "Show / Hide Bar",
+                "Show / Hide Alfred (Ctrl+Space)",
                 lambda _icon, _item: self.root.after(0, self.toggle_bar_visibility),
                 default=True,
             ),
             pystray.MenuItem(
-                lambda _item: "Unmute Mic" if self._muted else "Mute Mic",
+                "Mute / Unmute Mic",
                 lambda _icon, _item: self.root.after(0, self._on_mute_clicked),
             ),
             pystray.MenuItem(
@@ -980,7 +1053,7 @@ class AlfredUI:
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "Quit",
+                "Quit Alfred",
                 lambda _icon, _item: self.root.after(0, self.quit_app),
             ),
         )
