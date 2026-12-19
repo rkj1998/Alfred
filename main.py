@@ -111,6 +111,7 @@ async def run_alfred(
     )
     live_client_ref.append(live_client)
     planner.set_progress_callback(live_client.send_progress_update)
+    planner.set_handoff_callback(live_client.announce_delegation)
 
     if on_ready is not None:
         on_ready(audio_io, tool_registry, live_client)

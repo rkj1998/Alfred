@@ -24,6 +24,11 @@ OUTPUT_BLOCK_FRAMES = 1200  # 50 ms at 24 kHz (2400 bytes)
 DEFAULT_ECHO_TAIL_SECONDS = 0.200  # 200 ms tail after speaker playback finishes
 RMS_ATTACK_ALPHA = 0.45
 RMS_DECAY_ALPHA = 0.22
+VOICE_PREVIEW_SAMPLE_TEXT = "Hello, I'm Alfred. Ready when you are."
+VOICE_PREVIEW_TIMEOUT_SECONDS = 20.0
+
+_VOICE_PREVIEW_CACHE: dict[str, bytes] = {}
+_VOICE_PREVIEW_CACHE_LOCK = threading.Lock()
 
 
 def compute_rms_level(pcm_bytes: bytes) -> float:
@@ -240,3 +245,169 @@ class AudioIO:
             )
         else:
             self._output_level = _smooth_level(self._output_level, 0.0)
+
+
+def play_pcm_bytes(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = OUTPUT_SAMPLE_RATE,
+    output_device: int | str | None = None,
+) -> None:
+    """Play 16-bit mono PCM bytes synchronously on the selected sounddevice output."""
+    if not pcm_bytes:
+        return
+    usable = len(pcm_bytes) - (len(pcm_bytes) % SAMPLE_WIDTH_BYTES)
+    if usable <= 0:
+        return
+    with sd.RawOutputStream(
+        samplerate=sample_rate,
+        device=output_device,
+        channels=CHANNELS,
+        dtype="int16",
+    ) as stream:
+        stream.write(pcm_bytes[:usable])
+
+
+def clear_voice_preview_cache() -> None:
+    """Clear the in-memory voice preview PCM cache."""
+    with _VOICE_PREVIEW_CACHE_LOCK:
+        _VOICE_PREVIEW_CACHE.clear()
+
+
+async def _synthesize_voice_preview_async(
+    api_key: str,
+    voice_name: str,
+    *,
+    live_model: str = "gemini-4-live",
+    sample_text: str = VOICE_PREVIEW_SAMPLE_TEXT,
+    api_version: str = "v1beta",
+) -> bytes:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options={"api_version": api_version},
+    )
+    live_config = types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+            )
+        ),
+        thinking_config=types.ThinkingConfig(thinking_level="minimal"),
+    )
+
+    chunks = bytearray()
+    async with client.aio.live.connect(model=live_model, config=live_config) as session:
+        await session.send_client_content(
+            turns=types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        text=(
+                            "Speak the following greeting aloud verbatim and nothing else: "
+                            f"{sample_text}"
+                        )
+                    )
+                ],
+            ),
+            turn_complete=True,
+        )
+        async for message in session.receive():
+            sc = message.server_content
+            if sc and sc.model_turn and sc.model_turn.parts:
+                for part in sc.model_turn.parts:
+                    if part.inline_data and part.inline_data.data:
+                        chunks.extend(part.inline_data.data)
+            if sc and getattr(sc, "turn_complete", False):
+                break
+    return bytes(chunks)
+
+
+def synthesize_voice_preview(
+    api_key: str,
+    voice_name: str,
+    *,
+    live_model: str = "gemini-4-live",
+    sample_text: str = VOICE_PREVIEW_SAMPLE_TEXT,
+    timeout: float = VOICE_PREVIEW_TIMEOUT_SECONDS,
+) -> bytes:
+    """Synthesize a short 24 kHz mono PCM16 voice preview via a single gemini-4-live turn."""
+    cleaned_key = api_key.strip()
+    if not cleaned_key:
+        raise ValueError("GEMINI_API_KEY is required to preview voices.")
+    cleaned_voice = voice_name.strip() or "Puck"
+
+    async def _run() -> bytes:
+        return await asyncio.wait_for(
+            _synthesize_voice_preview_async(
+                cleaned_key,
+                cleaned_voice,
+                live_model=live_model.strip() or "gemini-4-live",
+                sample_text=sample_text,
+            ),
+            timeout=timeout,
+        )
+
+    pcm_bytes = asyncio.run(_run())
+    if not pcm_bytes:
+        raise RuntimeError(f"No audio returned while previewing voice '{cleaned_voice}'.")
+    return pcm_bytes
+
+
+def get_or_synthesize_voice_preview(
+    api_key: str,
+    voice_name: str,
+    *,
+    live_model: str = "gemini-4-live",
+    sample_text: str = VOICE_PREVIEW_SAMPLE_TEXT,
+    cache: dict[str, bytes] | None = None,
+    synthesizer: Callable[..., bytes] | None = None,
+) -> bytes:
+    """Return cached PCM preview audio for voice_name, synthesizing on first request."""
+    cleaned_voice = voice_name.strip() or "Puck"
+    target_cache = _VOICE_PREVIEW_CACHE if cache is None else cache
+
+    with _VOICE_PREVIEW_CACHE_LOCK:
+        cached = target_cache.get(cleaned_voice)
+    if cached:
+        return cached
+
+    synth_fn = synthesize_voice_preview if synthesizer is None else synthesizer
+    pcm_bytes = synth_fn(
+        api_key,
+        cleaned_voice,
+        live_model=live_model,
+        sample_text=sample_text,
+    )
+    if pcm_bytes:
+        with _VOICE_PREVIEW_CACHE_LOCK:
+            target_cache[cleaned_voice] = pcm_bytes
+    return pcm_bytes
+
+
+def preview_voice(
+    api_key: str,
+    voice_name: str,
+    *,
+    output_device: int | str | None = None,
+    live_model: str = "gemini-4-live",
+    sample_text: str = VOICE_PREVIEW_SAMPLE_TEXT,
+    cache: dict[str, bytes] | None = None,
+    synthesizer: Callable[..., bytes] | None = None,
+    player: Callable[..., None] | None = None,
+) -> bytes:
+    """Fetch (or use cached) sample greeting audio for voice_name and play it."""
+    pcm_bytes = get_or_synthesize_voice_preview(
+        api_key,
+        voice_name,
+        live_model=live_model,
+        sample_text=sample_text,
+        cache=cache,
+        synthesizer=synthesizer,
+    )
+    play_fn = play_pcm_bytes if player is None else player
+    play_fn(pcm_bytes, sample_rate=OUTPUT_SAMPLE_RATE, output_device=output_device)
+    return pcm_bytes

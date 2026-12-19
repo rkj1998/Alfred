@@ -19,7 +19,10 @@ from tools.safety import ActionCancelledError
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[str], Awaitable[None]]
+HandoffCallback = Callable[[str], Awaitable[Any]]
 EventCallback = Callable[[dict[str, Any]], None]
+
+DELEGATION_HANDOFF_PHRASE = "I am delegating this task to a more efficient model."
 
 
 def short_planner_label(model_name: str) -> str:
@@ -31,6 +34,25 @@ def short_planner_label(model_name: str) -> str:
     if tail.lower() == "lite" and len(parts) >= 2:
         return f"{parts[-2].capitalize()} Lite"
     return tail.capitalize()
+
+
+def format_planner_thinking_detail(model_name: str) -> str:
+    """Format the live sub-label shown while waiting on PLANNER_MODEL."""
+    return f"{short_planner_label(model_name)} is thinking..."
+
+
+def format_planner_action_detail(
+    model_name: str,
+    step_description: str,
+    step_index: int,
+    total_steps: int,
+    max_desc_chars: int = 58,
+) -> str:
+    """Format the live sub-label shown while executing an individual TaskPlan step."""
+    cleaned = " ".join(step_description.split())
+    if len(cleaned) > max_desc_chars:
+        cleaned = cleaned[: max_desc_chars - 1].rstrip() + "…"
+    return f"{short_planner_label(model_name)} action: {cleaned} ({step_index}/{total_steps})"
 
 AllowedStepTool = Literal[
     "open_app",
@@ -108,6 +130,7 @@ class TaskPlanner:
         tool_registry: ToolRegistry,
         on_progress: ProgressCallback | None = None,
         on_event: EventCallback | None = None,
+        on_handoff: HandoffCallback | None = None,
     ) -> None:
         self._client = client
         self._config = config
@@ -115,6 +138,7 @@ class TaskPlanner:
         self._tools = tool_registry
         self._on_progress = on_progress
         self._on_event = on_event
+        self._on_handoff = on_handoff
 
     def set_progress_callback(self, callback: ProgressCallback | None) -> None:
         self._on_progress = callback
@@ -122,12 +146,36 @@ class TaskPlanner:
     def set_event_callback(self, callback: EventCallback | None) -> None:
         self._on_event = callback
 
-    def _emit_status(self, status: str, detail: str = "") -> None:
+    def set_handoff_callback(self, callback: HandoffCallback | None) -> None:
+        self._on_handoff = callback
+
+    def _emit_status(self, status: str, detail: str = "", detail_text: str = "") -> None:
         if self._on_event is not None:
             try:
-                self._on_event({"type": "status", "status": status, "detail": detail})
+                self._on_event(
+                    {
+                        "type": "status",
+                        "status": status,
+                        "detail": detail,
+                        "detail_text": detail_text,
+                    }
+                )
             except Exception:
                 logger.debug("Ignoring planner event callback error", exc_info=True)
+
+    def _emit_detail(self, detail_text: str) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event({"type": "planner_detail", "detail_text": detail_text})
+            except Exception:
+                logger.debug("Ignoring planner detail callback error", exc_info=True)
+
+    async def _announce_handoff(self) -> None:
+        if self._on_handoff is not None:
+            try:
+                await self._on_handoff(DELEGATION_HANDOFF_PHRASE)
+            except Exception:
+                logger.debug("Ignoring planner handoff callback error", exc_info=True)
 
     async def _report_progress(self, message: str) -> None:
         logger.info("[Planner] %s", message)
@@ -147,126 +195,142 @@ class TaskPlanner:
             raise ActionCancelledError("Task cancelled before planning started.")
 
         planner_label = short_planner_label(self._config.planner_model)
-        self._emit_status("PLANNING", f"{planner_label} planning...")
+        thinking_detail = format_planner_thinking_detail(self._config.planner_model)
+        self._emit_status(
+            "PLANNING",
+            f"{planner_label} planning...",
+            detail_text=thinking_detail,
+        )
+        await self._announce_handoff()
         await self._report_progress(f"Capturing screen and planning: {instruction}")
 
-        screenshot_bytes, desktop_state = await asyncio.gather(
-            self._screen.capture_snapshot(),
-            self._tools.os.get_desktop_state(),
-        )
+        try:
+            screenshot_bytes, desktop_state = await asyncio.gather(
+                self._screen.capture_snapshot(),
+                self._tools.os.get_desktop_state(),
+            )
 
-        browser_state: dict[str, Any] | None = None
-        if self._tools.browser.is_connected:
-            try:
-                browser_state = await self._tools.browser.get_page_summary(
-                    max_chars=1500,
+            browser_state: dict[str, Any] | None = None
+            if self._tools.browser.is_connected:
+                try:
+                    browser_state = await self._tools.browser.get_page_summary(
+                        max_chars=1500,
+                        cancel_event=cancel_event,
+                    )
+                except Exception:
+                    logger.debug("Could not collect browser summary for planner", exc_info=True)
+
+            if cancel_event.is_set():
+                raise ActionCancelledError("Task cancelled before planner model call.")
+
+            context_payload = {
+                "instruction": instruction,
+                "desktop_state": desktop_state,
+                "browser_state": browser_state,
+            }
+
+            response = await self._client.aio.models.generate_content(
+                model=self._config.planner_model,
+                contents=[
+                    types.Part.from_bytes(data=screenshot_bytes, mime_type="image/jpeg"),
+                    types.Part.from_text(
+                        text=(
+                            "Plan the desktop/browser steps for this request:\n"
+                            f"{json.dumps(context_payload, ensure_ascii=False)}"
+                        )
+                    ),
+                ],
+                config=types.GenerateContentConfig(
+                    system_instruction=PLANNER_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=TaskPlan,
+                    temperature=0.1,
+                ),
+            )
+
+            if cancel_event.is_set():
+                raise ActionCancelledError("Task cancelled after planning.")
+
+            raw_text = response.text or ""
+            plan = TaskPlan.model_validate_json(raw_text)
+            steps = plan.steps[:12]
+
+            if not steps:
+                return {
+                    "status": "ok",
+                    "summary": plan.summary or "No desktop actions were required.",
+                    "completed_steps": [],
+                }
+
+            await self._report_progress(
+                f"Plan ready ({len(steps)} step(s)): {plan.summary}"
+            )
+
+            completed: list[dict[str, Any]] = []
+            for idx, step in enumerate(steps, start=1):
+                if cancel_event.is_set():
+                    raise ActionCancelledError(f"Task cancelled before step {idx}.")
+
+                try:
+                    parsed_args = json.loads(step.args_json) if step.args_json.strip() else {}
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+                except json.JSONDecodeError as exc:
+                    return {
+                        "status": "error",
+                        "summary": plan.summary,
+                        "completed_steps": completed,
+                        "failed_step": idx,
+                        "error": f"Planner emitted invalid args_json on step {idx}: {exc}",
+                    }
+
+                action_detail = format_planner_action_detail(
+                    self._config.planner_model,
+                    step.reason or step.tool,
+                    idx,
+                    len(steps),
+                )
+                self._emit_status(
+                    "EXECUTING_TOOL",
+                    f"{step.tool} ({idx}/{len(steps)})",
+                    detail_text=action_detail,
+                )
+                await self._report_progress(
+                    f"Step {idx}/{len(steps)}: {step.reason} ({step.tool})"
+                )
+
+                result = await self._tools.execute_atomic(
+                    step.tool,
+                    parsed_args,
+                    explicit_high_risk=step.is_high_risk,
+                    reason_override=step.reason,
                     cancel_event=cancel_event,
                 )
-            except Exception:
-                logger.debug("Could not collect browser summary for planner", exc_info=True)
+                step_record = {
+                    "step": idx,
+                    "tool": step.tool,
+                    "reason": step.reason,
+                    "result": result,
+                }
+                completed.append(step_record)
 
-        if cancel_event.is_set():
-            raise ActionCancelledError("Task cancelled before planner model call.")
-
-        context_payload = {
-            "instruction": instruction,
-            "desktop_state": desktop_state,
-            "browser_state": browser_state,
-        }
-
-        response = await self._client.aio.models.generate_content(
-            model=self._config.planner_model,
-            contents=[
-                types.Part.from_bytes(data=screenshot_bytes, mime_type="image/jpeg"),
-                types.Part.from_text(
-                    text=(
-                        "Plan the desktop/browser steps for this request:\n"
-                        f"{json.dumps(context_payload, ensure_ascii=False)}"
+                if result.get("status") not in {"ok"}:
+                    await self._report_progress(
+                        f"Stopped at step {idx}/{len(steps)}: {result.get('status')} — {result.get('error', '')}"
                     )
-                ),
-            ],
-            config=types.GenerateContentConfig(
-                system_instruction=PLANNER_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=TaskPlan,
-                temperature=0.1,
-            ),
-        )
+                    return {
+                        "status": result.get("status", "error"),
+                        "summary": plan.summary,
+                        "completed_steps": completed,
+                        "failed_step": idx,
+                        "error": result.get("error", "Step did not succeed."),
+                    }
 
-        if cancel_event.is_set():
-            raise ActionCancelledError("Task cancelled after planning.")
-
-        raw_text = response.text or ""
-        plan = TaskPlan.model_validate_json(raw_text)
-        steps = plan.steps[:12]
-
-        if not steps:
+            await self._report_progress(f"Completed all {len(steps)} step(s).")
             return {
                 "status": "ok",
-                "summary": plan.summary or "No desktop actions were required.",
-                "completed_steps": [],
+                "summary": plan.summary,
+                "completed_steps": completed,
             }
-
-        await self._report_progress(
-            f"Plan ready ({len(steps)} step(s)): {plan.summary}"
-        )
-
-        completed: list[dict[str, Any]] = []
-        for idx, step in enumerate(steps, start=1):
-            if cancel_event.is_set():
-                raise ActionCancelledError(f"Task cancelled before step {idx}.")
-
-            try:
-                parsed_args = json.loads(step.args_json) if step.args_json.strip() else {}
-                if not isinstance(parsed_args, dict):
-                    parsed_args = {}
-            except json.JSONDecodeError as exc:
-                return {
-                    "status": "error",
-                    "summary": plan.summary,
-                    "completed_steps": completed,
-                    "failed_step": idx,
-                    "error": f"Planner emitted invalid args_json on step {idx}: {exc}",
-                }
-
-            self._emit_status(
-                "EXECUTING_TOOL",
-                f"{step.tool} ({idx}/{len(steps)})",
-            )
-            await self._report_progress(
-                f"Step {idx}/{len(steps)}: {step.reason} ({step.tool})"
-            )
-
-            result = await self._tools.execute_atomic(
-                step.tool,
-                parsed_args,
-                explicit_high_risk=step.is_high_risk,
-                reason_override=step.reason,
-                cancel_event=cancel_event,
-            )
-            step_record = {
-                "step": idx,
-                "tool": step.tool,
-                "reason": step.reason,
-                "result": result,
-            }
-            completed.append(step_record)
-
-            if result.get("status") not in {"ok"}:
-                await self._report_progress(
-                    f"Stopped at step {idx}/{len(steps)}: {result.get('status')} — {result.get('error', '')}"
-                )
-                return {
-                    "status": result.get("status", "error"),
-                    "summary": plan.summary,
-                    "completed_steps": completed,
-                    "failed_step": idx,
-                    "error": result.get("error", "Step did not succeed."),
-                }
-
-        await self._report_progress(f"Completed all {len(steps)} step(s).")
-        return {
-            "status": "ok",
-            "summary": plan.summary,
-            "completed_steps": completed,
-        }
+        finally:
+            self._emit_detail("")

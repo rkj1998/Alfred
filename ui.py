@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import queue
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -15,6 +16,7 @@ import pystray
 import sounddevice as sd
 from PIL import Image, ImageDraw
 
+from audio_io import preview_voice
 from config import (
     VALID_THINKING_LEVELS,
     AlfredConfig,
@@ -448,20 +450,33 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self._key_toggle_btn.pack(side="right")
 
-        # 2. Voice dropdown
+        # 2. Voice dropdown + Preview button
         self._add_label(container, "Voice (VOICE_NAME)")
         voice_vals = list(VOICE_OPTIONS)
         if raw["VOICE_NAME"] and raw["VOICE_NAME"] not in voice_vals:
             voice_vals.insert(0, raw["VOICE_NAME"])
+        voice_row = ctk.CTkFrame(container, fg_color="transparent")
+        voice_row.pack(fill="x", pady=(0, 10))
         self.voice_combo = ctk.CTkComboBox(
-            container,
+            voice_row,
             values=voice_vals,
             fg_color="#1B1F2A",
             border_color="#2B3140",
             button_color="#2B3140",
         )
         self.voice_combo.set(raw["VOICE_NAME"] or "Puck")
-        self.voice_combo.pack(fill="x", pady=(0, 10))
+        self.voice_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self._preview_in_progress = False
+        self.voice_preview_btn = ctk.CTkButton(
+            voice_row,
+            text="Preview",
+            width=76,
+            fg_color="#242A38",
+            hover_color="#323A4E",
+            command=self._handle_voice_preview,
+        )
+        self.voice_preview_btn.pack(side="right")
 
         # 3. Planner & Live Model dropdowns
         self._add_label(container, "Planner Model (PLANNER_MODEL)")
@@ -622,6 +637,59 @@ class SettingsWindow(ctk.CTkToplevel):
         self.api_key_entry.configure(show="" if self._show_key else "*")
         self._key_toggle_btn.configure(text="Hide" if self._show_key else "Show")
 
+    def _handle_voice_preview(self) -> None:
+        if self._preview_in_progress:
+            return
+        api_key = self.api_key_entry.get().strip()
+        if not api_key:
+            api_key = read_raw_env_settings(self._env_file).get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            self.error_label.configure(text="Enter GEMINI_API_KEY to preview voices.")
+            return
+
+        voice_name = self.voice_combo.get().strip() or "Puck"
+        live_model = self.live_combo.get().strip() or "gemini-4-live"
+        output_device = parse_device_selection(self.audio_out_combo.get())
+
+        self._preview_in_progress = True
+        self.error_label.configure(text="")
+        self.voice_preview_btn.configure(state="disabled", text="Playing...")
+
+        def _worker() -> None:
+            err_msg = ""
+            try:
+                preview_voice(
+                    api_key,
+                    voice_name,
+                    output_device=output_device,
+                    live_model=live_model,
+                )
+            except Exception as exc:
+                logger.warning("Voice preview failed for %s: %s", voice_name, exc)
+                err_msg = f"Voice preview failed: {exc}"
+
+            def _finish() -> None:
+                self._preview_in_progress = False
+                try:
+                    if not self.winfo_exists():
+                        return
+                    self.voice_preview_btn.configure(state="normal", text="Preview")
+                    if err_msg:
+                        self.error_label.configure(text=err_msg)
+                except tk.TclError:
+                    pass
+
+            try:
+                self.after(0, _finish)
+            except tk.TclError:
+                self._preview_in_progress = False
+
+        threading.Thread(
+            target=_worker,
+            name=f"alfred-voice-preview-{voice_name}",
+            daemon=True,
+        ).start()
+
     def _on_fps_change(self, value: float) -> None:
         self._fps_label.configure(
             text=f"Screen Stream Rate (SCREEN_FPS): {value:.2f} FPS"
@@ -661,6 +729,7 @@ class AlfredUI:
     BAR_WIDTH = 620
     COLLAPSED_HEIGHT = 60
     EXPANDED_HEIGHT = 276
+    DETAIL_ROW_HEIGHT = 22
 
     def __init__(
         self,
@@ -679,6 +748,7 @@ class AlfredUI:
 
         self._muted = False
         self._status = "IDLE"
+        self._detail_text = ""
         self._log_expanded = False
         self._settings_win: SettingsWindow | None = None
         self._tray_icon: pystray.Icon | None = None
@@ -841,6 +911,19 @@ class AlfredUI:
         )
         self._mute_btn.pack(side="right", padx=(4, 0))
 
+        # Compact muted planner action sub-label (shown below main bar when active)
+        self._detail_label = ctk.CTkLabel(
+            self._outer,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color="#94A3B8",
+            anchor="w",
+            height=18,
+            cursor="fleur",
+        )
+        self._detail_label.bind("<ButtonPress-1>", self._start_drag)
+        self._detail_label.bind("<B1-Motion>", self._on_drag)
+
         # Expandable Mini Activity Log (initially hidden)
         self._log_frame = ctk.CTkFrame(self._outer, fg_color="#0D0F14", corner_radius=10)
         self._log_box = ctk.CTkTextbox(
@@ -861,7 +944,47 @@ class AlfredUI:
         y = self.root.winfo_y() + event.y - self._drag_offset[1]
         self.root.geometry(f"+{x}+{y}")
 
-    def set_status(self, status: str, detail: str = "") -> None:
+    @property
+    def detail_text(self) -> str:
+        """Current muted planner sub-label text (empty when idle)."""
+        return self._detail_text
+
+    def _update_window_geometry(self) -> None:
+        base_h = self.EXPANDED_HEIGHT if self._log_expanded else self.COLLAPSED_HEIGHT
+        extra_h = self.DETAIL_ROW_HEIGHT if self._detail_text else 0
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        self.root.geometry(f"{self.BAR_WIDTH}x{base_h + extra_h}+{x}+{y}")
+
+    def set_detail_text(self, text: str) -> None:
+        """Update or clear the compact muted sub-label under the floating bar header."""
+        cleaned = " ".join(text.split())
+        if len(cleaned) > 84:
+            cleaned = cleaned[:83].rstrip() + "…"
+        if cleaned == self._detail_text:
+            return
+        self._detail_text = cleaned
+        self._detail_label.configure(text=cleaned)
+        if cleaned:
+            if not self._detail_label.winfo_manager():
+                pack_kwargs: dict[str, Any] = {
+                    "fill": "x",
+                    "padx": 14,
+                    "pady": (0, 6),
+                }
+                if self._log_expanded and self._log_frame.winfo_manager():
+                    pack_kwargs["before"] = self._log_frame
+                self._detail_label.pack(**pack_kwargs)
+        else:
+            if self._detail_label.winfo_manager():
+                self._detail_label.pack_forget()
+        self._update_window_geometry()
+
+    def set_status(
+        self,
+        status: str,
+        detail: str = "",
+        detail_text: str | None = None,
+    ) -> None:
         canonical = normalize_agent_state(status)
         self._status = canonical
         self.visualizer.set_state(canonical)
@@ -877,6 +1000,11 @@ class AlfredUI:
         self._pill_frame.configure(fg_color=pill_bg)
         self._status_dot.configure(text_color=dot_color)
         self._status_label.configure(text=label_text)
+
+        if detail_text is not None:
+            self.set_detail_text(detail_text)
+        elif canonical not in {"PLANNING", "EXECUTING_TOOL"}:
+            self.set_detail_text("")
 
     def set_muted_visual(self, muted: bool) -> None:
         self._muted = muted
@@ -950,15 +1078,13 @@ class AlfredUI:
 
     def toggle_activity_log(self) -> None:
         self._log_expanded = not self._log_expanded
-        x, y = self.root.winfo_x(), self.root.winfo_y()
         if self._log_expanded:
             self._log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
             self._log_btn.configure(text="▴")
-            self.root.geometry(f"{self.BAR_WIDTH}x{self.EXPANDED_HEIGHT}+{x}+{y}")
         else:
             self._log_frame.pack_forget()
             self._log_btn.configure(text="▾")
-            self.root.geometry(f"{self.BAR_WIDTH}x{self.COLLAPSED_HEIGHT}+{x}+{y}")
+        self._update_window_geometry()
 
     def _set_muted(self, muted: bool) -> None:
         setter = getattr(self._controller, "set_muted", None)
@@ -977,12 +1103,14 @@ class AlfredUI:
 
     def _on_stop_clicked(self) -> None:
         cancelled = self._controller.cancel_actions()
+        self.set_detail_text("")
         self.append_log(f"Cancelled {cancelled} active action(s)")
 
     def handle_escape_hotkey(self) -> None:
         """Cancel active actions, or hide the bar to the tray if nothing is running."""
         cancelled = self._controller.cancel_actions()
         if cancelled > 0:
+            self.set_detail_text("")
             self.append_log(f"[Esc] Cancelled {cancelled} active action(s)")
         elif self.is_bar_visible():
             self.hide_bar()
@@ -1080,7 +1208,13 @@ class AlfredUI:
     def _handle_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
         if etype == "status":
-            self.set_status(str(event.get("status", "Idle")), str(event.get("detail", "")))
+            self.set_status(
+                str(event.get("status", "Idle")),
+                str(event.get("detail", "")),
+                detail_text=event.get("detail_text"),
+            )
+        elif etype == "planner_detail":
+            self.set_detail_text(str(event.get("detail_text", "")))
         elif etype == "mute":
             self.set_muted_visual(bool(event.get("muted", False)))
         elif etype == "transcript":

@@ -12,7 +12,11 @@ from google.genai import types
 
 from audio_io import AudioIO
 from config import AlfredConfig
-from planner import short_planner_label
+from planner import (
+    DELEGATION_HANDOFF_PHRASE,
+    format_planner_thinking_detail,
+    short_planner_label,
+)
 from screen_stream import ScreenStreamer
 from tools import ToolRegistry, build_tool_declarations
 
@@ -27,6 +31,7 @@ Guidelines:
 - Use Playwright browser tools (open_url, click_text, fill_input, get_page_summary) for web tasks.
 - Use Windows OS tools (open_app, focus_window, click_element, type_text, press_key, scroll) for native desktop apps.
 - For multi-step workflows that require inspecting the screen and chaining several actions, call delegate_complex_task(instruction).
+- When handing off to delegate_complex_task, briefly acknowledge the handoff (for example, "I am delegating this task to a more efficient model.") without stalling or delaying tool execution.
 - Respect user safety: never attempt to bypass confirmation prompts for deleting files, sending messages, or running shell commands.
 - If the user cancels an action (Esc) or interrupts you mid-sentence, acknowledge briefly and wait for the next instruction.
 """
@@ -87,6 +92,7 @@ class LiveClient:
         self._resume_handle: str | None = None
         self._reconnect_event = asyncio.Event()
         self._running_tools = 0
+        self._delegation_announced = False
         self.interaction_status: str = "IDLE"
 
     def _emit(self, payload: dict[str, Any]) -> None:
@@ -121,6 +127,32 @@ class LiveClient:
                 await self._session.send_realtime_input(audio_stream_end=True)
         except Exception:
             logger.debug("Ignoring audio_stream_end error on mute", exc_info=True)
+
+    async def announce_delegation(self, phrase: str = DELEGATION_HANDOFF_PHRASE) -> bool:
+        """Instruct the active Live session to speak a delegation handoff cue if not already announcing it."""
+        if self._session is None or self._delegation_announced:
+            return False
+        self._delegation_announced = True
+        try:
+            async with self._send_lock:
+                await self._session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                text=(
+                                    "[System Notice] Immediately say aloud to the user, "
+                                    f'verbatim and concisely: "{phrase}"'
+                                )
+                            )
+                        ],
+                    ),
+                    turn_complete=True,
+                )
+            return True
+        except Exception:
+            logger.debug("Ignoring delegation handoff announcement error", exc_info=True)
+            return False
 
     async def send_progress_update(self, message: str) -> None:
         """Send a non-interrupting planner progress update to the active Live session."""
@@ -174,8 +206,10 @@ class LiveClient:
                     "type": "status",
                     "status": "PLANNING",
                     "detail": f"{planner_label} planning...",
+                    "detail_text": format_planner_thinking_detail(self._config.planner_model),
                 }
             )
+            await self.announce_delegation()
         else:
             self._emit({"type": "status", "status": "EXECUTING_TOOL", "detail": call_name})
         self._emit(
@@ -190,6 +224,8 @@ class LiveClient:
             result = await self._tools.execute_tool(call_name, call_args)
         finally:
             self._running_tools = max(0, self._running_tools - 1)
+            if call_name == "delegate_complex_task":
+                self._delegation_announced = False
 
         self._emit(
             {
@@ -283,12 +319,15 @@ class LiveClient:
                 if sc.input_transcription and sc.input_transcription.text:
                     text = sc.input_transcription.text.strip()
                     if text:
+                        self._delegation_announced = False
                         logger.info("You: %s", text)
                         self._emit({"type": "transcript", "role": "You", "text": text})
 
                 if sc.output_transcription and sc.output_transcription.text:
                     text = sc.output_transcription.text.strip()
                     if text:
+                        if "delegat" in text.lower():
+                            self._delegation_announced = True
                         logger.info("Alfred: %s", text)
                         self._emit({"type": "transcript", "role": "Alfred", "text": text})
 
